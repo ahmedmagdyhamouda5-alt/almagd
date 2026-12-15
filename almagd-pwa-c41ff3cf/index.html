@@ -4,10 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#0d5c63">
-<link rel="manifest" href="manifest.json">
-<link rel="icon" href="icons/icon-192.png" sizes="192x192">
-<link rel="apple-touch-icon" href="icons/icon-192.png">
 <meta name="mobile-web-app-capable" content="yes">
+<meta name="almagd-build" content="v11-2026-12-15">
 <title>المجد جروب - إدارة الشغل</title>
 <style>
 :root{
@@ -197,6 +195,7 @@ table.tbl-month th{font-size:.7rem}
 .dl{display:grid; grid-template-columns:auto 1fr; gap:4px 12px; font-size:.9rem}
 .dl dt{color:var(--muted); font-size:.82rem}
 .dl dd{margin:0; font-weight:600}
+.photo-grid{display:flex; flex-direction:column; gap:6px}
 
 /* print */
 #printarea{display:none}
@@ -224,6 +223,10 @@ table.tbl-month th{font-size:.7rem}
 .inv .foot{margin-top:18px; display:flex; justify-content:space-between; font-size:.82rem; color:#444}
 .inv .thanks{margin-top:16px; text-align:center; font-size:.9rem; color:#0d5c63}
 </style>
+<link rel="manifest" href="manifest.json">
+<link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
+<link rel="icon" type="image/png" sizes="512x512" href="icons/icon-512.png">
+<link rel="apple-touch-icon" href="icons/icon-192.png">
 </head>
 <body>
 <header class="appbar" id="appbar">
@@ -258,11 +261,12 @@ const BLANK = {
     address: '',
     taxNo: '',
     logo: '',
-    lastBackup: ''
+    lastBackup: '',
+    sync: { enabled: false, decided: false, uid: '', email: '', projectId: '', apiKey: '', authDomain: '', lastSync: '' }
   },
-  counters: { invoice: 0, job: 0, customer: 0 },
+  counters: { invoice: 0, job: 0, customer: 0, purchase: 0, intake: 0, quote: 0, contract: 0 },
   items: [], supplies: [], customers: [], sales: [], payments: [],
-  returns: [], jobs: [], faults: [], expenses: []
+  returns: [], jobs: [], faults: [], expenses: [], appointments: [], warranties: [], purchases: [], intakes: [], quotes: [], contracts: [], devices: []
 };
 let db = null;
 let storageOK = true;
@@ -275,7 +279,7 @@ function loadDB() {
     db = Object.assign(JSON.parse(JSON.stringify(BLANK)), parsed);
     db.settings = Object.assign({}, BLANK.settings, parsed.settings || {});
     db.counters = Object.assign({}, BLANK.counters, parsed.counters || {});
-    ['items','supplies','customers','sales','payments','returns','jobs','faults','expenses'].forEach(k => {
+    ['items','supplies','customers','sales','payments','returns','jobs','faults','expenses','appointments','warranties','purchases','intakes','quotes','contracts','devices'].forEach(k => {
       if (!Array.isArray(db[k])) db[k] = [];
     });
   } catch (e) {
@@ -384,6 +388,7 @@ function stockOf(itemId) {
   if (!it) return 0;
   let q = num(it.opening);
   db.supplies.forEach(s => { if (s.itemId === itemId) q += num(s.qty); });
+  (db.purchases || []).forEach(p => { if (!p.void) (p.lines || []).forEach(l => { if (l.itemId === itemId) q += num(l.qty); }); });
   db.returns.forEach(r => { if (r.itemId === itemId && r.condition === 'سليم') q += num(r.qty); });
   db.sales.forEach(s => { if (!s.void) (s.lines || []).forEach(l => { if (l.itemId === itemId) q -= num(l.qty); }); });
   db.jobs.forEach(j => { if (!j.void) (j.parts || []).forEach(p => { if (p.itemId === itemId) q -= num(p.qty); }); });
@@ -391,12 +396,13 @@ function stockOf(itemId) {
 }
 function stockParts(itemId) {
   const it = itemById(itemId) || {};
-  let supply = 0, sold = 0, used = 0, ret = 0;
+  let supply = 0, sold = 0, used = 0, ret = 0, bought = 0;
   db.supplies.forEach(s => { if (s.itemId === itemId) supply += num(s.qty); });
+  (db.purchases || []).forEach(p => { if (!p.void) (p.lines || []).forEach(l => { if (l.itemId === itemId) bought += num(l.qty); }); });
   db.returns.forEach(r => { if (r.itemId === itemId && r.condition === 'سليم') ret += num(r.qty); });
   db.sales.forEach(s => { if (!s.void) (s.lines || []).forEach(l => { if (l.itemId === itemId) sold += num(l.qty); }); });
   db.jobs.forEach(j => { if (!j.void) (j.parts || []).forEach(p => { if (p.itemId === itemId) used += num(p.qty); }); });
-  return { opening: num(it.opening), supply, sold, used, ret, balance: stockOf(itemId) };
+  return { opening: num(it.opening), supply, bought, sold, used, ret, balance: stockOf(itemId) };
 }
 function stockStatus(itemId) {
   const it = itemById(itemId);
@@ -452,8 +458,15 @@ let draft = null;
 
 function parseHash() {
   const h = (location.hash || '#/home').replace(/^#\/?/, '');
-  const parts = h.split('/').filter(Boolean);
-  return { parts, seg: parts[0] || 'home', arg: parts[1] || '', arg2: parts[2] || '' };
+  const qi = h.indexOf('?');
+  const path = qi >= 0 ? h.slice(0, qi) : h;
+  const q = qi >= 0 ? h.slice(qi + 1) : '';
+  const parts = path.split('/').filter(Boolean);
+  return { parts, seg: parts[0] || 'home', arg: parts[1] || '', arg2: parts[2] || '', q };
+}
+function qVal(q, key) {
+  const m = String(q || '').split('&').find(x => x.split('=')[0] === key);
+  return m ? decodeURIComponent(m.split('=').slice(1).join('=')) : '';
 }
 function go(hash) { location.hash = hash; }
 function back() {
@@ -464,7 +477,8 @@ const TABMAP = {
   stock: 'stock', item: 'stock', supply: 'stock',
   jobs: 'jobs', job: 'jobs', faults: 'faults', fault: 'faults',
   more: 'more', customers: 'more', customer: 'more', payments: 'more',
-  expenses: 'more', returns: 'more', reports: 'more', backup: 'more', settings: 'more', guide: 'more'
+  expenses: 'more', returns: 'more', reports: 'more', backup: 'more', settings: 'more', guide: 'more',
+  appts: 'more', appt: 'more', warranties: 'more', warranty: 'more', purchases: 'more', purchase: 'more', intakes: 'more', intake: 'more', quotes: 'more', quote: 'more', contracts: 'more', contract: 'more', devices: 'more', device: 'more', profit: 'more', month: 'more', account: 'more'
 };
 function setTab(seg) {
   const on = TABMAP[seg] || '';
@@ -552,8 +566,22 @@ ROUTES.home = function () {
   } else if (!db.sales.length && !db.jobs.length) {
     start = '<div class="info-box">الأصناف جاهزة. سجل أول فاتورة أو أول مهمة، وبعدها اعمل نسخة احتياطية من «المزيد».</div>';
   }
+  const ac = apptCounts(), wc = warrantyCounts();
+  const todays = db.appointments.filter(a => a.date === todayISO() && a.status === 'قادم').sort((x, y) => String(x.time || '').localeCompare(String(y.time || '')));
+  let dayCard = '';
+  if (ac.today || ac.overdue || todays.length) {
+    dayCard = '<div class="card"><h2>النهارده</h2>' +
+      '<div class="small muted">' + (ac.today ? ac.today + ' موعد النهارده' : 'مفيش مواعيد النهارده') + (ac.overdue ? ' • ' + ac.overdue + ' متأخر' : '') + '</div>' +
+      (todays.length ? '<div class="rows" style="margin-top:8px">' + todays.slice(0, 4).map(a =>
+        '<button class="row-item" data-act="go" data-href="#/appt/' + a.id + '"><div class="grow"><div class="name">' + esc(a.what || a.type) + '</div>' +
+        '<div class="meta">' + esc(custName(a.customerId)) + (a.time ? ' • <span class="num">' + esc(a.time) + '</span>' : '') + '</div></div>' +
+        '<span class="chev">‹</span></button>').join('') + '</div>' : '') +
+      '<div class="btnrow"><button class="btn btn-sm" data-act="go" data-href="#/appts">كل المواعيد</button>' +
+      (ac.overdue ? '<button class="btn btn-sm btn-danger" data-act="go" data-href="#/appts">' + ac.overdue + ' متأخر</button>' : '') + '</div></div>';
+  }
+  const warrantyWarn = wc.soon ? '<div class="note-box">' + wc.soon + ' ضمان قرب يخلص. راجعه من «سجل الضمان».</div>' : '';
   return head('الرئيسية', 'النهارده <span class="num">' + today + '</span>') +
-    start +
+    start + dayCard + warrantyWarn +
     '<div class="kpi-grid">' +
     kpi('مبيعات اليوم', money(k.salesToday)) +
     kpi('مبيعات الشهر', money(k.salesMonth)) +
@@ -753,6 +781,7 @@ ROUTES.invoice = function (r) {
     (!s.void ? '<button class="btn btn-ok" data-act="pay-add" data-ref="' + s.no + '"> دفعة</button>' : '') +
     (!s.void ? '<button class="btn" data-act="ret-new" data-no="' + s.no + '"> مرتجع</button>' : '') +
     '</div>' +
+    (!s.void ? '<div class="btnrow"><button class="btn btn-block" data-act="share-sale" data-no="' + s.no + '">إرسال على واتساب</button></div>' : '') +
     (!s.void ? '<div class="btnrow"><button class="btn btn-danger btn-block" data-act="sale-void" data-no="' + s.no + '">إلغاء الفاتورة (بدون مسح)</button></div>' : '');
 };
 function row2(a, b) {
@@ -804,6 +833,7 @@ ROUTES.item = function (r) {
     '<div class="card tight"><div class="dl">' +
     '<dt>رصيد افتتاحي</dt><dd class="num">' + fmt(p.opening) + '</dd>' +
     '<dt>توريد</dt><dd class="num">' + fmt(p.supply) + '</dd>' +
+    '<dt>مشتريات</dt><dd class="num">' + fmt(p.bought) + '</dd>' +
     '<dt>مبيعات</dt><dd class="num">' + fmt(p.sold) + '</dd>' +
     '<dt>صرف مهام</dt><dd class="num">' + fmt(p.used) + '</dd>' +
     '<dt>مرتجع سليم</dt><dd class="num">' + fmt(p.ret) + '</dd>' +
@@ -852,7 +882,7 @@ ROUTES.item = (function (orig) {
 
 /* supply */
 ROUTES.supply = function (r) {
-  const pre = (r.arg || '').replace('item=', '');
+  const pre = qVal(r.q, 'item') || (r.arg || '').replace('item=', '');
   const opts = db.items.map(i => '<option value="' + i.id + '"' + (pre === i.id ? ' selected' : '') + '>' + esc(i.name) + (i.code ? ' • ' + esc(i.code) : '') + '</option>').join('');
   return '<button class="backlink" data-act="go" data-href="#/stock">‹ المخزن</button>' +
     head('توريد / إضافة للمخزن', 'كل سطر بيزود أو يظبط رصيد صنف') +
@@ -874,7 +904,7 @@ ROUTES.supply = function (r) {
 const JOB_TYPES = ['صيانة طابعة', 'تركيب شبكة'];
 const JOB_STATUS = ['مفتوحة', 'جارية', 'خلصت'];
 function newJobDraft() {
-  return { kind: 'job', date: todayISO(), type: 'صيانة طابعة', customerId: '', newCustName: '', newCustPhone: '', site: '', model: '', serial: '', desc: '', status: 'مفتوحة', labor: '', paid: '', note: '', parts: [], pickerOpen: false, pickerQ: '' };
+  return { kind: 'job', date: todayISO(), type: 'صيانة طابعة', customerId: '', newCustName: '', newCustPhone: '', site: '', model: '', serial: '', blackMeter: '', colorMeter: '', desc: '', status: 'مفتوحة', labor: '', paid: '', note: '', nextNeed: '', parts: [], pickerOpen: false, pickerQ: '' };
 }
 ROUTES.jobs = function () {
   const st = ROUTES.jobs.st || '';
@@ -901,7 +931,7 @@ ROUTES.job = function (r) {
   if (r.arg2 === 'edit') {
     const j = jobByNo(r.arg);
     if (!j) return head('المهمة مش موجودة');
-    draft = { kind: 'job', editNo: j.no, date: j.date, type: j.type, customerId: j.customerId, newCustName: '', newCustPhone: '', site: j.site || '', model: j.model || '', serial: j.serial || '', desc: j.desc || '', status: j.status, labor: j.labor, paid: '', note: j.note || '', parts: (j.parts || []).map(p => ({ itemId: p.itemId, qty: p.qty, price: p.price })), pickerOpen: false, pickerQ: '' };
+    draft = { kind: 'job', editNo: j.no, date: j.date, type: j.type, customerId: j.customerId, newCustName: '', newCustPhone: '', site: j.site || '', model: j.model || '', serial: j.serial || '', desc: j.desc || '', status: j.status, labor: j.labor, paid: '', note: j.note || '', nextNeed: j.nextNeed || '', blackMeter: j.blackMeter == null ? '' : j.blackMeter, colorMeter: j.colorMeter == null ? '' : j.colorMeter, parts: (j.parts || []).map(p => ({ itemId: p.itemId, qty: p.qty, price: p.price })), pickerOpen: false, pickerQ: '' };
     return jobFormHTML(j);
   }
   const j = jobByNo(r.arg);
@@ -920,7 +950,9 @@ ROUTES.job = function (r) {
     (j.site ? '<dt>الموقع</dt><dd>' + esc(j.site) + '</dd>' : '') +
     (j.model ? '<dt>الموديل</dt><dd>' + esc(j.model) + '</dd>' : '') +
     (j.serial ? '<dt>السيريال</dt><dd class="num">' + esc(j.serial) + '</dd>' : '') +
+    ((num(j.blackMeter) || num(j.colorMeter)) ? '<dt>عداد أسود</dt><dd class="num">' + fmt(j.blackMeter) + '</dd><dt>عداد ألوان</dt><dd class="num">' + fmt(j.colorMeter) + '</dd>' : '') +
     (j.desc ? '<dt>وصف الشغل</dt><dd>' + esc(j.desc) + '</dd>' : '') +
+    (j.nextNeed ? '<dt>الزيارة الجاية محتاجة</dt><dd>' + esc(j.nextNeed) + '</dd>' : '') +
     '</div></div>' +
     (parts ? '<div class="section">القطع المستخدمة</div><div class="card" style="padding:8px 10px"><table class="tbl"><thead><tr><th>#</th><th>الصنف</th><th class="n">كمية</th><th class="n">سعر</th><th class="n">إجمالي</th></tr></thead><tbody>' + parts + '</tbody></table></div>' : '') +
     '<div class="card tight">' + row2('المصنعية', money(j.labor)) + row2('قيمة القطع', money(jobPartsValue(j))) +
@@ -933,9 +965,10 @@ ROUTES.job = function (r) {
     (!j.void ? '<button class="btn btn-primary" data-act="print-job" data-no="' + j.no + '">طباعة / PDF</button>' : '') +
     (!j.void ? '<button class="btn btn-ok" data-act="pay-add" data-ref="' + j.no + '"> دفعة</button>' : '') +
     '</div>' +
-    (!j.void ? '<div class="btnrow"><button class="btn" data-act="job-status" data-no="' + j.no + '">تغيير الحالة</button>' +
+    (!j.void ? '<div class="btnrow"><button class="btn" data-act="warranty-from-job" data-no="' + j.no + '">ضمان للجهاز</button><button class="btn" data-act="job-status" data-no="' + j.no + '">تغيير الحالة</button>' +
       '<button class="btn" data-act="go" data-href="#/job/' + j.no + '/edit"> تعديل</button></div>' +
-      '<div class="btnrow"><button class="btn btn-danger btn-block" data-act="job-void" data-no="' + j.no + '">إلغاء المهمة (بدون مسح)</button></div>' : '');
+      '<div class="btnrow"><button class="btn btn-danger btn-block" data-act="job-void" data-no="' + j.no + '">إلغاء المهمة (بدون مسح)</button></div>' : '') +
+    (!j.void ? followUpBlock('job', j.no) : '');
 };
 function jobFormHTML(j) {
   const d = draft;
@@ -964,6 +997,8 @@ function jobFormHTML(j) {
     '<div class="field"><label>الموقع / الفرع</label><input value="' + esc(d.site) + '" data-live="job-head" data-f="site"></div>' +
     '<div class="grid2"><div class="field"><label>الموديل</label><input value="' + esc(d.model) + '" data-live="job-head" data-f="model"></div>' +
     '<div class="field"><label>السيريال</label><input value="' + esc(d.serial) + '" data-live="job-head" data-f="serial"></div></div>' +
+    '<div class="grid2"><div class="field"><label>عداد أسود</label><input type="number" inputmode="numeric" value="' + esc(d.blackMeter) + '" placeholder="0" data-live="job-head" data-f="blackMeter"></div>' +
+    '<div class="field"><label>عداد ألوان</label><input type="number" inputmode="numeric" value="' + esc(d.colorMeter) + '" placeholder="0" data-live="job-head" data-f="colorMeter"></div></div>' +
     '<div class="field"><label>وصف الشغل</label><textarea data-live="job-head" data-f="desc">' + esc(d.desc) + '</textarea></div>' +
     '<div class="field"><label>الحالة</label><select data-live="job-head" data-f="status">' + JOB_STATUS.map(s => '<option' + (d.status === s ? ' selected' : '') + '>' + s + '</option>').join('') + '</select></div>' +
     '</div>' +
@@ -974,6 +1009,8 @@ function jobFormHTML(j) {
     '<div class="card">' +
     '<div class="field"><label>المصنعية</label><input type="number" inputmode="decimal" step="any" value="' + esc(d.labor) + '" placeholder="0" data-live="job-head" data-f="labor"></div>' +
     (isEdit ? '' : '<div class="field"><label>المدفوع الآن (اختياري)</label><input type="number" inputmode="decimal" step="any" value="' + esc(d.paid) + '" placeholder="0" data-live="job-head" data-f="paid"></div>') +
+    '<div class="field"><label>الزيارة الجاية محتاجة إيه</label><input value="' + esc(d.nextNeed) + '" placeholder="تونر، درم..." data-live="job-head" data-f="nextNeed"></div>' +
+    '<div class="btnrow" style="margin-top:0">' + ['تونر','درم','فيوزر','بكرة سحب','قطع أخرى'].map(x => '<button type="button" class="btn btn-sm" data-act="job-need-chip" data-t="' + x + '">' + x + '</button>').join('') + '</div>' +
     '<div class="field"><label>ملاحظات</label><input value="' + esc(d.note) + '" data-live="job-head" data-f="note"></div>' +
     '</div>' +
     (d.pickerOpen ? '' : '<div class="totalbar"><span class="lbl">إجمالي المهمة</span><span class="amt" id="job-total">' + money(total) + '</span></div>') +
@@ -1003,11 +1040,11 @@ function saveJob() {
   const parts = d.parts.map(p => ({ itemId: p.itemId, qty: num(p.qty), price: num(p.price) }));
   if (isEdit) {
     const j = jobByNo(d.editNo);
-    Object.assign(j, { date: d.date, type: d.type, customerId: customerId === '__new' ? '' : customerId, site: d.site.trim(), model: d.model.trim(), serial: d.serial.trim(), desc: d.desc.trim(), status: d.status, labor: num(d.labor), note: d.note.trim(), parts });
+    Object.assign(j, { date: d.date, type: d.type, customerId: customerId === '__new' ? '' : customerId, site: d.site.trim(), model: d.model.trim(), serial: d.serial.trim(), desc: d.desc.trim(), status: d.status, labor: num(d.labor), note: d.note.trim(), nextNeed: String(d.nextNeed || '').trim(), parts, blackMeter: d.blackMeter === '' ? '' : num(d.blackMeter), colorMeter: d.colorMeter === '' ? '' : num(d.colorMeter) });
     saveDB(); draft = null; toast('اتعدلت المهمة ' + j.no); go('#/job/' + j.no); return;
   }
   const no = bumpJob();
-  const job = { id: uid(), no, date: d.date || todayISO(), type: d.type, customerId: customerId === '__new' ? '' : customerId, site: d.site.trim(), model: d.model.trim(), serial: d.serial.trim(), desc: d.desc.trim(), status: d.status, labor: num(d.labor), note: d.note.trim(), parts, void: false, createdAt: new Date().toISOString() };
+  const job = { id: uid(), no, date: d.date || todayISO(), type: d.type, customerId: customerId === '__new' ? '' : customerId, site: d.site.trim(), model: d.model.trim(), serial: d.serial.trim(), desc: d.desc.trim(), status: d.status, labor: num(d.labor), note: d.note.trim(), nextNeed: String(d.nextNeed || '').trim(), parts, blackMeter: d.blackMeter === '' ? '' : num(d.blackMeter), colorMeter: d.colorMeter === '' ? '' : num(d.colorMeter), void: false, createdAt: new Date().toISOString() };
   db.jobs.push(job);
   const paid = num(d.paid);
   if (paid) db.payments.push({ id: uid(), date: job.date, type: 'مهمة خدمة', ref: no, amount: paid, method: 'نقدي', note: '', customerId: job.customerId });
@@ -1097,7 +1134,11 @@ ROUTES.customer = function (r) {
     '<div class="btnrow"><button class="btn" data-act="go" data-href="#/customer/' + c.id + '/edit"> تعديل البيانات</button>' +
     '<button class="btn" data-act="go" data-href="#/sell"> فاتورة</button></div>' +
     '<div class="section">الفواتير</div>' + (sales.length ? '<div class="rows">' + sRows + '</div>' : '<div class="small muted">مفيش فواتير</div>') +
-    '<div class="section">المهام</div>' + (jobs.length ? '<div class="rows">' + jRows + '</div>' : '<div class="small muted">مفيش مهام</div>');
+    '<div class="section">المهام</div>' + (jobs.length ? '<div class="rows">' + jRows + '</div>' : '<div class="small muted">مفيش مهام</div>') +
+    '<div class="section">الأجهزة</div>' +
+    (devicesOf(c.id).length ? '<div class="rows">' + devicesOf(c.id).map(dv => '<button class="row-item" data-act="go" data-href="#/device/' + dv.id + '"><div class="grow"><div class="name">' + esc(dv.device || 'جهاز') + '</div><div class="meta">' + (dv.serial ? 'سيريال <span class="num">' + esc(dv.serial) + '</span>' : '') + (dv.installDate ? ' • <span class="num">' + fmtDate(dv.installDate) + '</span>' : '') + '</div></div><span class="chev">‹</span></button>').join('') + '</div>'
+      : '<div class="small muted">مفيش أجهزة مسجلة</div>') +
+    '<div class="btnrow"><button class="btn btn-sm" data-act="go" data-href="#/device/new?c=' + c.id + '">+ جهاز للعميل</button></div>';
 };
 function customerForm(c) {
   const isNew = !c;
@@ -1226,6 +1267,7 @@ ROUTES.reports = function () {
     let sales = 0, supply = 0, ret = 0, collect = 0;
     activeSales().forEach(s => { if (monthKey(s.date) === mk) sales += saleTotal(s); });
     db.supplies.forEach(s => { if (monthKey(s.date) === mk) supply += num(s.qty) * num(s.cost); });
+    (db.purchases || []).forEach(p => { if (!p.void && monthKey(p.date) === mk) supply += purchaseTotal(p); });
     db.returns.forEach(x => { if (monthKey(x.date) === mk) ret += num(x.value); });
     db.payments.forEach(p => { if (monthKey(p.date) === mk) collect += num(p.amount); });
     return '<tr><td>' + monthLabel(mk) + '</td><td class="n">' + fmt(sales) + '</td><td class="n">' + fmt(supply) + '</td><td class="n">' + fmt(ret) + '</td><td class="n">' + fmt(collect) + '</td></tr>';
@@ -1243,11 +1285,13 @@ ROUTES.reports = function () {
   const topRows = Object.keys(top).map(id => ({ id, q: top[id] })).sort((a, b) => b.q - a.q).slice(0, 10)
     .map(x => '<tr><td>' + esc((itemById(x.id) || {}).name || '—') + '</td><td class="n">' + fmt(x.q) + '</td></tr>').join('');
   return head('التقارير', 'كل الأرقام بتتحسب لوحدها من الحركة المسجلة') +
+    '<div class="btnrow"><button class="btn btn-primary btn-block" data-act="print-reports">طباعة / حفظ PDF</button></div>' +
     '<div class="card" style="padding:8px 10px"><h3 style="margin:6px 4px">آخر 12 شهر</h3>' +
     '<table class="tbl tbl-month"><thead><tr><th>الشهر</th><th class="n">مبيعات</th><th class="n">توريد</th><th class="n">مرتجع</th><th class="n">تحصيل</th></tr></thead><tbody>' + rows + '</tbody></table>' +
     '<div class="tiny muted" style="margin:6px 4px">المبيعات هنا مش منقوصة المرتجعات، والمرتجعات في عمود لوحدها.</div></div>' +
     '<div class="card" style="padding:8px 10px"><h3 style="margin:6px 4px">المخزون حسب التصنيف</h3>' +
     '<table class="tbl"><thead><tr><th>التصنيف</th><th class="n">عدد الأصناف</th><th class="n">قيمة بالتكلفة</th></tr></thead><tbody>' + byCat + '</tbody></table></div>' +
+    (suppliersOutstanding() > 0 ? '<div class="card tight"><div class="small muted">مستحق للموردين</div><div style="font-size:1.1rem;font-weight:800" class="num">' + money(suppliersOutstanding()) + '</div><div class="tiny muted">من فواتير المشتريات غير المسددة</div></div>' : '') +
     '<div class="card" style="padding:8px 10px"><h3 style="margin:6px 4px">المهام</h3>' +
     '<table class="tbl"><tbody><tr><td>مفتوحة</td><td class="n">' + fmt(jOpen) + '</td></tr><tr><td>جارية</td><td class="n">' + fmt(jRun) + '</td></tr><tr><td>خلصت</td><td class="n">' + fmt(jDone) + '</td></tr></tbody></table></div>' +
     '<div class="card" style="padding:8px 10px"><h3 style="margin:6px 4px">أكتر 10 أصناف مبيعاً</h3>' +
@@ -1331,11 +1375,21 @@ ROUTES.more = function () {
   const links = [
     ['', 'العملاء', '#/customers', db.customers.length + ' عميل'],
     ['', 'الفواتير', '#/invoices', db.sales.length + ' فاتورة'],
+    ['', 'المواعيد والزيارات', '#/appts', apptCounts().today + ' النهارده • ' + apptCounts().overdue + ' متأخرة'],
+    ['', 'سجل الضمان', '#/warranties', warrantyCounts().soon + ' قربت تخلص'],
+    ['', 'عقود الصيانة', '#/contracts', db.contracts.filter(c => c.active).length + ' عقد شغال'],
+    ['', 'أجهزة العملاء', '#/devices', db.devices.length + ' جهاز'],
+    ['', 'عروض الأسعار', '#/quotes', db.quotes.filter(q => q.status === 'مفتوح').length + ' مستني رد'],
+    ['', 'إيصالات الاستلام', '#/intakes', db.intakes.length + ' إيصال'],
+    ['', 'فواتير المشتريات', '#/purchases', suppliersOutstanding() > 0 ? 'مستحق ' + money(suppliersOutstanding()) : 'كلها مسددة'],
     ['', 'المدفوعات', '#/payments', money(db.payments.reduce((a, p) => a + num(p.amount), 0))],
     ['', 'المرتجعات', '#/returns', db.returns.length + ' مرتجع'],
     ['', 'المصاريف', '#/expenses', money(db.expenses.reduce((a, e) => a + num(e.amount), 0))],
+    ['', 'الأرباح', '#/profit', 'ربح الشهر والهامش'],
+    ['', 'تقرير آخر الشهر', '#/month', 'جاهز للطباعة والإرسال'],
     ['', 'التقارير', '#/reports', 'شهري ومخزون'],
     ['', 'نسخة احتياطية', '#/backup', db.settings.lastBackup ? 'آخر نسخة ' + fmtDate(db.settings.lastBackup) : 'مطلوبة'],
+    ['', 'الحساب والمزامنة', '#/account', (db.settings.sync && db.settings.sync.enabled) ? 'شغالة' : 'اختياري'],
     ['', 'الإعدادات', '#/settings', 'العنوان واللوجو'],
     ['', 'دليل الاستخدام', '#/guide', 'خطوات الشغل اليومي']
   ];
@@ -1343,6 +1397,1480 @@ ROUTES.more = function () {
     '<div class="rows">' + links.map(l => '<button class="row-item" data-act="go" data-href="' + l[2] + '"><div class="grow"><div class="name">' + l[1] + '</div><div class="meta">' + esc(l[3]) + '</div></div><span class="chev">‹</span></button>').join('') + '</div>' +
     '<div class="card tight" style="margin-top:16px"><div class="small muted">' + esc(db.settings.biz) + ' • ' + esc(db.settings.owner) + ' • <span class="num">' + esc(db.settings.phone) + '</span></div></div>';
 };
+/* ============ APPOINTMENTS & VISITS ============ */
+const APPT_TYPES = ['زيارة صيانة', 'تركيب شبكة', 'تسليم جهاز', 'متابعة عميل', 'أخرى'];
+const APPT_STATUS = ['قادم', 'تم', 'ملغي'];
+
+function isoOf(d) { return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); }
+function addMonthsISO(iso, months) {
+  const p = String(iso || todayISO()).split('-');
+  const d = new Date(parseInt(p[0], 10), parseInt(p[1], 10) - 1, parseInt(p[2], 10));
+  const day = d.getDate();
+  d.setMonth(d.getMonth() + num(months));
+  if (d.getDate() < day) d.setDate(0);
+  return isoOf(d);
+}
+function dayDiff(a, b) {
+  const A = new Date(String(a) + 'T00:00:00');
+  const B = new Date(String(b) + 'T00:00:00');
+  return Math.round((B - A) / 86400000);
+}
+
+function createFollowUp(o) {
+  const a = { id: uid(), date: o.date, time: '', customerId: o.customerId || '', type: 'زيارة صيانة', what: o.what || 'زيارة متابعة', place: o.place || '', note: '', status: 'قادم', reminded: false, jobNo: o.jobNo || '', serial: o.serial || '', warrantyId: o.warrantyId || '', need: o.need || '', createdAt: new Date().toISOString() };
+  db.appointments.push(a);
+  saveDB();
+  return a;
+}
+function followUpBlock(kind, id, extra) {
+  const m = [['1', 'بعد شهر'], ['3', 'بعد 3 شهور'], ['6', 'بعد 6 شهور']];
+  return '<div class="section">زيارة قادمة</div>' +
+    '<div class="card tight"><div class="small muted" style="margin-bottom:8px">اعمل موعد متابعة لنفس العميل والجهاز، وهيظهر في المواعيد وتقدر تضيفه لتقويم التليفون.</div>' +
+    '<div class="btnrow">' + m.map(x => '<button class="btn btn-sm" data-act="followup" data-kind="' + kind + '" data-id="' + id + '" data-m="' + x[0] + '">' + x[1] + '</button>').join('') + '</div>' +
+    '<div class="field" style="margin-top:10px"><label>أو تاريخ محدد</label><input type="date" id="fu-' + id + '"></div>' +
+    '<div class="btnrow"><button class="btn btn-sm btn-block" data-act="followup-date" data-kind="' + kind + '" data-id="' + id + '">اعمل موعد في التاريخ ده</button></div>' +
+    '</div>';
+}
+
+function needBox(need) {
+  const tokens = String(need).split(/[،,\n]+/).map(x => x.trim()).filter(Boolean);
+  const rows = tokens.map(t => {
+    const it = db.items.find(i => (i.name + ' ' + (i.code || '')).toLowerCase().includes(t.toLowerCase()));
+    if (!it) return '<div class="small">' + esc(t) + ' — <span class="muted">مش في المخزن</span></div>';
+    const q = stockOf(it.id);
+    return '<div class="small">' + esc(t) + ' — ' + (q > 0 ? '<b class="num">' + fmt(q) + '</b> متاح' : '<span style="color:var(--danger)">خلص</span>') + ' <span class="muted tiny">(' + esc(it.name) + ')</span></div>';
+  }).join('');
+  return '<div class="card tight"><div class="small muted" style="margin-bottom:6px">الزيارة الجاية محتاجة</div>' + rows + '<div class="tiny muted" style="margin-top:6px">ملاحظة للزيارة بس، مش بتحجز ولا بتنزل من المخزن.</div></div>';
+}
+function apptById(id) { return db.appointments.find(a => a.id === id) || null; }
+function warrantyById(id) { return db.warranties.find(w => w.id === id) || null; }
+function apptIsOverdue(a) { return a.status === 'قادم' && a.date < todayISO(); }
+function apptWhen(a) {
+  const d = dayDiff(todayISO(), a.date);
+  if (d === 0) return 'النهارده';
+  if (d === 1) return 'بكرة';
+  if (d === -1) return 'امبارح';
+  if (d < 0) return 'فات ' + fmt(-d) + ' يوم';
+  if (d <= 7) return 'بعد ' + fmt(d) + ' يوم';
+  return '';
+}
+function warrantyInfo(w) {
+  const end = addMonthsISO(w.start, w.months);
+  const left = dayDiff(todayISO(), end);
+  let key = 'ok', label = 'سارية', cls = 'chip-ok';
+  if (left < 0) { key = 'over'; label = 'انتهت'; cls = 'chip-danger'; }
+  else if (left <= 30) { key = 'soon'; label = 'قربت تخلص'; cls = 'chip-warn'; }
+  return { end, left, key, label, cls };
+}
+function apptCounts() {
+  const t = todayISO();
+  let today = 0, overdue = 0, upcoming = 0;
+  db.appointments.forEach(a => {
+    if (a.status !== 'قادم') return;
+    if (a.date < t) overdue++;
+    else if (a.date === t) today++;
+    else upcoming++;
+  });
+  return { today, overdue, upcoming };
+}
+function warrantyCounts() {
+  let soon = 0, over = 0, ok = 0;
+  db.warranties.forEach(w => { const i = warrantyInfo(w); if (i.key === 'soon') soon++; else if (i.key === 'over') over++; else ok++; });
+  return { soon, over, ok };
+}
+
+ROUTES.appts = function () {
+  const f = ROUTES.appts.f || '';
+  const t = todayISO();
+  let list = db.appointments.slice();
+  if (f === 'over') list = list.filter(a => apptIsOverdue(a));
+  else if (f === 'today') list = list.filter(a => a.date === t && a.status === 'قادم');
+  else if (f === 'next') list = list.filter(a => a.date > t && a.status === 'قادم');
+  else if (f === 'done') list = list.filter(a => a.status === 'تم');
+  else list = list.filter(a => a.status === 'قادم');
+  list.sort((a, b) => String(a.date + (a.time || '')).localeCompare(String(b.date + (b.time || ''))));
+  const c = apptCounts();
+  const rows = list.map(a => {
+    const over = apptIsOverdue(a);
+    return '<button class="row-item" data-act="go" data-href="#/appt/' + a.id + '" style="align-items:flex-start">' +
+      '<div class="grow"><div class="name">' + esc(a.what || a.type) + '</div>' +
+      '<div class="meta">' + esc(custName(a.customerId)) + (a.place ? ' • ' + esc(a.place) : '') + '</div>' +
+      '<div class="meta"><span class="num">' + fmtDate(a.date) + (a.time ? ' • ' + esc(a.time) : '') + '</span>' +
+      (apptWhen(a) ? ' • ' + esc(apptWhen(a)) : '') + (a.reminded ? ' • اتذكّر' : '') + '</div></div>' +
+      (over ? '<span class="chip chip-danger">متأخر</span>' : a.status === 'تم' ? '<span class="chip chip-ok">تم</span>' : '<span class="chip chip-info">' + esc(a.type) + '</span>') +
+      '</button>';
+  }).join('');
+  const pills = [['', 'الجاي', c.upcoming + c.today], ['today', 'النهارده', c.today], ['over', 'متأخرة', c.overdue], ['next', 'بعد كده', c.upcoming], ['done', 'تم', '']]
+    .map(p => '<button class="' + (f === p[0] ? 'on' : '') + '" data-act="appt-filter" data-f="' + p[0] + '">' + p[1] + (p[2] !== '' ? ' (' + fmt(p[2]) + ')' : '') + '</button>').join('');
+  return head('المواعيد والزيارات', c.today + ' النهارده • ' + c.overdue + ' متأخرة') +
+    '<div class="pill-list">' + pills + '</div>' +
+    '<div class="btnrow"><button class="btn btn-primary btn-block" data-act="go" data-href="#/appt/new">+ موعد جديد</button></div>' +
+    (list.length ? '<div class="rows" style="margin-top:12px">' + rows + '</div>'
+      : emptyBox(f === 'over' ? 'مفيش مواعيد متأخرة' : f === 'done' ? 'مفيش مواعيد خلصت' : 'مفيش مواعيد مسجلة'));
+};
+
+ROUTES.appt = function (r) {
+  if (r.arg === 'new') return apptForm(null);
+  if (r.arg2 === 'edit') { const a = apptById(r.arg); return a ? apptForm(a) : head('الموعد مش موجود'); }
+  const a = apptById(r.arg);
+  if (!a) return head('الموعد مش موجود') + '<div class="card">' + emptyBox('الموعد ده مش موجود') + '</div>';
+  const cust = custById(a.customerId);
+  return '<button class="backlink" data-act="go" data-href="#/appts">‹ كل المواعيد</button>' +
+    head(esc(a.what || a.type), '<span class="num">' + fmtDate(a.date) + (a.time ? ' • ' + esc(a.time) : '') + '</span> • ' + esc(a.type)) +
+    (apptIsOverdue(a) ? '<div class="danger-box">الموعد ده فات ومحصلش. اتصل بالعميل أو اقفله.</div>' : '') +
+    '<div class="card tight"><div class="dl">' +
+    '<dt>العميل</dt><dd>' + esc(custName(a.customerId)) + '</dd>' +
+    (cust && cust.phone ? '<dt>التليفون</dt><dd class="num">' + esc(cust.phone) + '</dd>' : '') +
+    (a.place ? '<dt>المكان</dt><dd>' + esc(a.place) + '</dd>' : '') +
+    '<dt>الحالة</dt><dd>' + esc(a.status) + (a.reminded ? ' • اتذكّر' : '') + '</dd>' +
+    (a.note ? '<dt>ملاحظات</dt><dd>' + esc(a.note) + '</dd>' : '') +
+    (a.jobNo ? '<dt>بعد مهمة</dt><dd class="num">' + esc(a.jobNo) + '</dd>' : '') +
+    '</div></div>' +
+    (a.need ? needBox(a.need) : '') +
+    '<div class="btnrow">' +
+    (cust && cust.phone ? '<a class="btn btn-ok" href="tel:' + esc(cust.phone) + '">اتصال</a>' : '') +
+    (a.status === 'قادم' ? '<button class="btn btn-primary" data-act="appt-done" data-id="' + a.id + '">تم الزيارة</button>' : '') +
+    '</div>' +
+    '<div class="btnrow">' +
+    '<button class="btn" data-act="appt-ics" data-id="' + a.id + '">ضيف للتقويم</button>' +
+    '<button class="btn" data-act="appt-remind" data-id="' + a.id + '">' + (a.reminded ? 'شيل علامة التذكير' : 'اتذكّرته') + '</button>' +
+    '<button class="btn" data-act="go" data-href="#/appt/' + a.id + '/edit">تعديل</button>' +
+    '</div>' +
+    (a.status === 'قادم' ? '<div class="btnrow"><button class="btn btn-danger btn-block" data-act="appt-cancel" data-id="' + a.id + '">إلغاء الموعد</button></div>' : '') +
+    (a.status !== 'قادم' ? '<div class="btnrow"><button class="btn btn-block" data-act="appt-reopen" data-id="' + a.id + '">رجّعه للجاي</button></div>' : '');
+};
+
+function apptForm(a) {
+  const isNew = !a;
+  const x = a || { date: todayISO(), time: '', customerId: '', type: 'زيارة صيانة', what: '', place: '', note: '', status: 'قادم', reminded: false };
+  const custOpts = '<option value="">بدون عميل</option>' + db.customers.map(c => '<option value="' + c.id + '"' + (x.customerId === c.id ? ' selected' : '') + '>' + esc(c.name) + (c.phone ? ' • ' + esc(c.phone) : '') + '</option>').join('');
+  return '<button class="backlink" data-act="go" data-href="' + (isNew ? '#/appts' : '#/appt/' + a.id) + '">‹ رجوع</button>' +
+    head(isNew ? 'موعد جديد' : 'تعديل موعد') +
+    '<form data-form="appt" data-id="' + (isNew ? '' : a.id) + '"><div class="card">' +
+    '<div class="grid2"><div class="field"><label>التاريخ *</label><input name="date" type="date" value="' + esc(x.date) + '" required></div>' +
+    '<div class="field"><label>الوقت</label><input name="time" type="time" value="' + esc(x.time) + '"></div></div>' +
+    '<div class="field"><label>العميل</label><select name="customerId">' + custOpts + '</select></div>' +
+    '<div class="field"><label>نوع الموعد</label><select name="type">' + APPT_TYPES.map(t => '<option' + (x.type === t ? ' selected' : '') + '>' + t + '</option>').join('') + '</select></div>' +
+    '<div class="field"><label>الموعد بخصوص إيه *</label><input name="what" value="' + esc(x.what) + '" placeholder="مثال: صيانة طابعة الشركة" required></div>' +
+    '<div class="field"><label>المكان</label><input name="place" value="' + esc(x.place) + '" placeholder="العنوان أو اسم المكان"></div>' +
+    '<div class="field"><label>ملاحظات</label><input name="note" value="' + esc(x.note) + '"></div>' +
+    '</div><div class="btnrow"><button class="btn btn-primary btn-block" type="submit">حفظ الموعد</button></div></form>';
+}
+
+/* ============ WARRANTY ============ */
+ROUTES.warranties = function () {
+  const q = (ROUTES.warranties.q || '').trim().toLowerCase();
+  const f = ROUTES.warranties.f || '';
+  let list = db.warranties.slice();
+  if (q) list = list.filter(w => ((w.device || '') + ' ' + (w.serial || '') + ' ' + custName(w.customerId) + ' ' + (itemById(w.itemId) ? itemById(w.itemId).name : '')).toLowerCase().includes(q));
+  if (f) list = list.filter(w => warrantyInfo(w).key === f);
+  list.sort((a, b) => String(warrantyInfo(a).end).localeCompare(String(warrantyInfo(b).end)));
+  const c = warrantyCounts();
+  const rows = list.map(w => {
+    const info = warrantyInfo(w);
+    return '<button class="row-item" data-act="go" data-href="#/warranty/' + w.id + '">' +
+      '<div class="grow"><div class="name">' + esc(w.device || (itemById(w.itemId) || {}).name || 'جهاز') + '</div>' +
+      '<div class="meta">' + esc(custName(w.customerId)) + (w.serial ? ' • <span class="num">' + esc(w.serial) + '</span>' : '') + '</div>' +
+      '<div class="meta">لحد <span class="num">' + fmtDate(info.end) + '</span>' + (info.left >= 0 ? ' • باقي <span class="num">' + fmt(info.left) + '</span> يوم' : ' • فاتت') + '</div>' +
+      ((num(w.blackMeter) || num(w.colorMeter)) ? '<div class="meta">عداد: أسود <span class="num">' + fmt(w.blackMeter) + '</span> • ألوان <span class="num">' + fmt(w.colorMeter) + '</span></div>' : '') +
+      '</div>' +
+      '<span class="chip ' + info.cls + '">' + info.label + '</span></button>';
+  }).join('');
+  const pills = [['', 'الكل'], ['soon', 'قربت تخلص (' + fmt(c.soon) + ')'], ['over', 'انتهت (' + fmt(c.over) + ')'], ['ok', 'سارية (' + fmt(c.ok) + ')']]
+    .map(p => '<button class="' + (f === p[0] ? 'on' : '') + '" data-act="warranty-filter" data-f="' + p[0] + '">' + p[1] + '</button>').join('');
+  return head('سجل الضمان', '<span class="num">' + db.warranties.length + '</span> جهاز مسجل') +
+    '<div class="field">' + searchBox('warranty-q', 'ابحث بالسيريال أو اسم العميل أو الجهاز', ROUTES.warranties.q) + '</div>' +
+    '<div class="pill-list">' + pills + '</div>' +
+    '<div class="btnrow"><button class="btn btn-primary btn-block" data-act="go" data-href="#/warranty/new">+ ضمان جديد</button></div>' +
+    (list.length ? '<div class="rows" style="margin-top:12px">' + rows + '</div>' : emptyBox(q ? 'مفيش نتيجة بالبحث ده' : 'مفيش ضمانات مسجلة'));
+};
+
+let warrantyPrefill = null;
+ROUTES.warranty = function (r) {
+  if (r.arg === 'new') { const pre = warrantyPrefill; warrantyPrefill = null; return warrantyForm(null, pre); }
+  if (r.arg2 === 'edit') { const w = warrantyById(r.arg); return w ? warrantyForm(w) : head('الضمان مش موجود'); }
+  const w = warrantyById(r.arg);
+  if (!w) return head('الضمان مش موجود') + '<div class="card">' + emptyBox('الضمان ده مش موجود') + '</div>';
+  const info = warrantyInfo(w);
+  const cust = custById(w.customerId);
+  return '<button class="backlink" data-act="go" data-href="#/warranties">‹ سجل الضمان</button>' +
+    head(esc(w.device || (itemById(w.itemId) || {}).name || 'جهاز'), esc(custName(w.customerId))) +
+    '<div class="kpi-grid"><div class="kpi"><div class="k">حالة الضمان</div><div class="v" style="font-size:1rem"><span class="chip ' + info.cls + '">' + info.label + '</span></div></div>' +
+    kpi(info.left >= 0 ? 'باقي' : 'فاتت', '<span class="num">' + fmt(Math.abs(info.left)) + '</span> يوم') + '</div>' +
+    '<div class="card tight"><div class="dl">' +
+    '<dt>البداية</dt><dd class="num">' + fmtDate(w.start) + '</dd>' +
+    '<dt>المدة</dt><dd class="num">' + fmt(w.months) + ' شهر</dd>' +
+    '<dt>النهاية</dt><dd class="num">' + fmtDate(info.end) + '</dd>' +
+    (w.serial ? '<dt>السيريال</dt><dd class="num">' + esc(w.serial) + '</dd>' : '') +
+    ((num(w.blackMeter) || num(w.colorMeter)) ? '<dt>عداد أسود</dt><dd class="num">' + fmt(w.blackMeter) + '</dd><dt>عداد ألوان</dt><dd class="num">' + fmt(w.colorMeter) + '</dd>' : '') +
+    (cust && cust.phone ? '<dt>تليفون العميل</dt><dd class="num">' + esc(cust.phone) + '</dd>' : '') +
+    (w.note ? '<dt>ملاحظات</dt><dd>' + esc(w.note) + '</dd>' : '') +
+    '</div></div>' +
+    readingsCard(w) +
+    followUpBlock('warranty', w.id) +
+    '<div class="btnrow">' +
+    (cust && cust.phone ? '<a class="btn btn-ok" href="tel:' + esc(cust.phone) + '">اتصال بالعميل</a>' : '') +
+    '<button class="btn" data-act="go" data-href="#/warranty/' + w.id + '/edit">تعديل</button>' +
+    '</div>';
+};
+
+function warrantyForm(w, pre) {
+  const isNew = !w;
+  const x = w || Object.assign({ customerId: '', itemId: '', device: '', serial: '', start: todayISO(), months: 12, note: '', blackMeter: '', colorMeter: '' }, pre || {});
+  const custOpts = '<option value="">بدون عميل</option>' + db.customers.map(c => '<option value="' + c.id + '"' + (x.customerId === c.id ? ' selected' : '') + '>' + esc(c.name) + '</option>').join('');
+  const itemOpts = '<option value="">مش من المخزن (جهاز خارجي)</option>' + db.items.map(i => '<option value="' + i.id + '"' + (x.itemId === i.id ? ' selected' : '') + '>' + esc(i.name) + (i.model ? ' • ' + esc(i.model) : '') + '</option>').join('');
+  return '<button class="backlink" data-act="go" data-href="' + (isNew ? '#/warranties' : '#/warranty/' + w.id) + '">‹ رجوع</button>' +
+    head(isNew ? 'ضمان جديد' : 'تعديل ضمان') +
+    '<form data-form="warranty" data-id="' + (isNew ? '' : w.id) + '"><div class="card">' +
+    '<div class="field"><label>العميل</label><select name="customerId">' + custOpts + '</select></div>' +
+    '<div class="field"><label>الصنف من المخزن (اختياري)</label><select name="itemId">' + itemOpts + '</select></div>' +
+    '<div class="field"><label>اسم الجهاز *</label><input name="device" value="' + esc(x.device) + '" placeholder="مثال: طابعة HP 1102" required></div>' +
+    '<div class="field"><label>السيريال</label><input name="serial" value="' + esc(x.serial) + '"></div>' +
+    '<div class="grid2"><div class="field"><label>عداد أسود</label><input name="blackMeter" type="number" inputmode="numeric" value="' + (x.blackMeter === '' || x.blackMeter == null ? '' : esc(x.blackMeter)) + '" placeholder="0"></div>' +
+    '<div class="field"><label>عداد ألوان</label><input name="colorMeter" type="number" inputmode="numeric" value="' + (x.colorMeter === '' || x.colorMeter == null ? '' : esc(x.colorMeter)) + '" placeholder="0"></div></div>' +
+    '<div class="grid2"><div class="field"><label>تاريخ البداية</label><input name="start" type="date" value="' + esc(x.start) + '"></div>' +
+    '<div class="field"><label>المدة (شهور)</label><input name="months" type="number" inputmode="numeric" min="1" value="' + esc(x.months) + '"></div></div>' +
+    '<div class="btnrow" style="margin-top:0"><button type="button" class="btn btn-sm" data-act="warranty-preset" data-m="3">3 شهور</button>' +
+    '<button type="button" class="btn btn-sm" data-act="warranty-preset" data-m="6">6 شهور</button>' +
+    '<button type="button" class="btn btn-sm" data-act="warranty-preset" data-m="12">سنة</button>' +
+    '<button type="button" class="btn btn-sm" data-act="warranty-preset" data-m="24">سنتين</button></div>' +
+    '<div class="field"><label>ملاحظات</label><input name="note" value="' + esc(x.note) + '"></div>' +
+    '</div><div class="btnrow"><button class="btn btn-primary btn-block" type="submit">حفظ الضمان</button></div></form>';
+}
+
+function readingsCard(w) {
+  const list = (w.readings || []).slice().sort((a, b) => String(a.date).localeCompare(String(b.date)));
+  let prevB = num(w.blackMeter), prevC = num(w.colorMeter);
+  const rows = list.map(r => {
+    const db_ = num(r.black) - prevB, dc = num(r.color) - prevC;
+    prevB = num(r.black); prevC = num(r.color);
+    return '<tr><td class="num">' + fmtDate(r.date) + '</td><td class="n">' + fmt(r.black) + '</td><td class="n">' + fmt(r.color) + '</td>' +
+      '<td class="n" style="color:var(--muted)">' + (db_ ? '+' + fmt(db_) : '—') + ' / ' + (dc ? '+' + fmt(dc) : '—') + '</td></tr>';
+  }).join('');
+  return '<div class="section">قراءات العداد</div>' +
+    (list.length ? '<div class="card" style="padding:8px 10px"><table class="tbl"><thead><tr><th class="num">التاريخ</th><th class="n">أسود</th><th class="n">ألوان</th><th class="n">الفرق</th></tr></thead><tbody>' + rows + '</tbody></table></div>'
+      : '<div class="card tight small muted">مفيش قراءات مسجلة. أول قراءة هي اللي كتبتها في الضمان.</div>') +
+    '<form data-form="reading" data-id="' + w.id + '"><div class="card">' +
+    '<div class="grid3"><div class="field"><label>التاريخ</label><input name="date" type="date" value="' + todayISO() + '"></div>' +
+    '<div class="field"><label>عداد أسود</label><input name="black" type="number" inputmode="numeric" placeholder="0"></div>' +
+    '<div class="field"><label>عداد ألوان</label><input name="color" type="number" inputmode="numeric" placeholder="0"></div></div>' +
+    '<div class="btnrow"><button class="btn btn-block" type="submit">أضف قراءة</button></div>' +
+    '</div></form>';
+}
+/* ============ PURCHASE INVOICES ============ */
+function purchaseById(id) { return db.purchases.find(p => p.id === id) || null; }
+function purchaseTotal(p) { return (p.lines || []).reduce((a, l) => a + num(l.qty) * num(l.cost), 0); }
+function purchasePaid(p) {
+  const extra = (p.payments || []).reduce((a, x) => a + num(x.amount), 0);
+  return num(p.paid) + extra;
+}
+function purchaseDue(p) { return purchaseTotal(p) - purchasePaid(p); }
+function supplierBalances() {
+  const map = {};
+  db.purchases.forEach(p => {
+    if (p.void) return;
+    const name = String(p.supplier || 'بدون مورد').trim() || 'بدون مورد';
+    map[name] = (map[name] || 0) + purchaseDue(p);
+  });
+  return Object.keys(map).map(k => ({ name: k, due: map[k] })).filter(x => Math.abs(x.due) > 0.009).sort((a, b) => b.due - a.due);
+}
+function suppliersOutstanding() { return supplierBalances().reduce((a, x) => a + x.due, 0); }
+function newPurchaseDraft() {
+  return { kind: 'purchase', date: todayISO(), supplier: '', supplierInv: '', paid: '', note: '', lines: [], pickerOpen: false, pickerQ: '', newItemOpen: false, ni: { code: '', name: '', price: '', unit: 'قطعة' } };
+}
+ROUTES.purchases = function () {
+  const f = ROUTES.purchases.f || '';
+  const sup = ROUTES.purchases.sup || '';
+  let list = db.purchases.slice();
+  if (f === 'due') list = list.filter(p => !p.void && purchaseDue(p) > 0.009);
+  if (sup) list = list.filter(p => String(p.supplier || '').trim() === sup);
+  list.sort((a, b) => String(b.date).localeCompare(String(a.date)) || String(b.no).localeCompare(String(a.no)));
+  const out = suppliersOutstanding();
+  const rows = list.map(p => {
+    const due = purchaseDue(p);
+    return '<button class="row-item" data-act="go" data-href="#/purchase/' + p.id + '">' +
+      '<div class="grow"><div class="name">' + esc(p.no) + ' • ' + esc(p.supplier || 'بدون مورد') + (p.void ? ' <span class="chip chip-danger">ملغية</span>' : '') + '</div>' +
+      '<div class="meta"><span class="num">' + fmtDate(p.date) + '</span>' + (p.supplierInv ? ' • فاتورة المورد <span class="num">' + esc(p.supplierInv) + '</span>' : '') +
+      (due > 0.009 && !p.void ? ' • باقي <span class="num">' + money(due) + '</span>' : '') + '</div></div>' +
+      '<div class="end"><div class="big num">' + money(purchaseTotal(p)) + '</div></div></button>';
+  }).join('');
+  const bals = supplierBalances();
+  return head('فواتير المشتريات', 'مستحق للموردين <b class="num">' + money(out) + '</b>') +
+    (bals.length ? '<div class="card tight"><div class="small muted" style="margin-bottom:6px">أرصدة الموردين</div>' +
+      bals.slice(0, 6).map(x => '<button class="row-item" style="padding:8px 6px;border:0;background:none" data-act="purch-sup" data-sup="' + esc(x.name) + '">' +
+        '<div class="grow"><div class="name small">' + esc(x.name) + '</div></div><div class="end"><div class="num">' + money(x.due) + '</div></div></button>').join('') +
+      (sup ? '<button class="btn btn-sm" data-act="purch-sup" data-sup="">عرض كل المشتريات</button>' : '') + '</div>' : '') +
+    '<div class="pill-list"><button class="' + (f === '' ? 'on' : '') + '" data-act="purch-filter" data-f="">الكل</button>' +
+    '<button class="' + (f === 'due' ? 'on' : '') + '" data-act="purch-filter" data-f="due">غير مسددة</button></div>' +
+    '<div class="btnrow"><button class="btn btn-primary btn-block" data-act="go" data-href="#/purchase/new">+ فاتورة مشتريات</button></div>' +
+    (list.length ? '<div class="rows" style="margin-top:12px">' + rows + '</div>' : emptyBox('مفيش فواتير مشتريات مسجلة'));
+};
+
+ROUTES.purchase = function (r) {
+  if (r.arg === 'new') { if (!draft || draft.kind !== 'purchase') draft = newPurchaseDraft(); return purchaseFormHTML(); }
+  const p = purchaseById(r.arg);
+  if (!p) return head('الفاتورة مش موجودة') + '<div class="card">' + emptyBox('فاتورة المشتريات دي مش موجودة') + '</div>';
+  const total = purchaseTotal(p), paid = purchasePaid(p), due = total - paid;
+  const lines = (p.lines || []).map((l, i) => {
+    const it = itemById(l.itemId) || { name: 'صنف محذوف', code: '' };
+    return '<tr><td class="num">' + (i + 1) + '</td><td>' + esc(it.name) + '</td><td class="n">' + fmt(l.qty) + '</td><td class="n">' + fmt(l.cost) + '</td><td class="n">' + fmt(num(l.qty) * num(l.cost)) + '</td></tr>';
+  }).join('');
+  const pays = (p.payments || []).map(x => '<tr><td class="num">' + fmtDate(x.date) + '</td><td>' + esc(x.method || '') + '</td><td class="n">' + fmt(x.amount) + '</td></tr>').join('');
+  return '<button class="backlink" data-act="go" data-href="#/purchases">‹ كل المشتريات</button>' +
+    head('مشتريات <span class="num">' + esc(p.no) + '</span>' + (p.void ? ' <span class="chip chip-danger">ملغية</span>' : ''),
+      esc(p.supplier || 'بدون مورد') + ' • <span class="num">' + fmtDate(p.date) + '</span>') +
+    '<div class="card tight"><div class="dl">' +
+    '<dt>المورد</dt><dd>' + esc(p.supplier || '—') + '</dd>' +
+    (p.supplierInv ? '<dt>فاتورة المورد</dt><dd class="num">' + esc(p.supplierInv) + '</dd>' : '') +
+    (p.note ? '<dt>ملاحظات</dt><dd>' + esc(p.note) + '</dd>' : '') +
+    '</div></div>' +
+    '<div class="card" style="padding:8px 10px"><table class="tbl"><thead><tr><th>#</th><th>الصنف</th><th class="n">كمية</th><th class="n">تكلفة</th><th class="n">إجمالي</th></tr></thead><tbody>' + lines + '</tbody></table></div>' +
+    '<div class="card tight">' + row2('إجمالي الفاتورة', money(total)) + row2('المدفوع', money(paid)) +
+    '<div class="hr"></div>' + row2('<b>الباقي للمورد</b>', '<b class="num">' + money(due) + '</b>') + '</div>' +
+    (pays ? '<div class="section">دفعات المورد</div><div class="card" style="padding:8px 10px"><table class="tbl"><tbody>' + pays + '</tbody></table></div>' : '') +
+    (p.void ? '<div class="danger-box">الفاتورة ملغية: البضاعة رجعت من المخزن تلقائيًا، ومش محسوبة في رصيد المورد.</div>' : '') +
+    (!p.void ? '<form data-form="purchpay" data-id="' + p.id + '"><div class="card"><h3>تسجيل دفعة للمورد</h3>' +
+      '<div class="grid3"><div class="field"><label>التاريخ</label><input name="date" type="date" value="' + todayISO() + '"></div>' +
+      '<div class="field"><label>المبلغ</label><input name="amount" type="number" inputmode="decimal" step="any"></div>' +
+      '<div class="field"><label>الطريقة</label><select name="method">' + PAY_METHODS.map(m => '<option>' + m + '</option>').join('') + '</select></div></div>' +
+      '<div class="btnrow"><button class="btn btn-block" type="submit">حفظ الدفعة</button></div></div></form>' : '') +
+    (!p.void ? '<div class="btnrow"><button class="btn btn-danger btn-block" data-act="purch-void" data-id="' + p.id + '">إلغاء الفاتورة (بدون مسح)</button></div>' : '');
+};
+
+function purchaseFormHTML() {
+  const d = draft;
+  const lineRows = d.lines.map((l, idx) => {
+    const it = itemById(l.itemId) || { name: '؟', code: '' };
+    return '<div class="line-edit"><div class="top"><div class="nm">' + esc(it.name) + ' <span class="tiny muted num">' + esc(it.code || '') + '</span></div>' +
+      '<button class="btn btn-sm btn-danger" data-act="purch-del-line" data-i="' + idx + '">حذف</button></div>' +
+      '<div class="qty"><div><label>الكمية</label><input type="number" inputmode="decimal" step="any" value="' + esc(l.qty) + '" data-live="purch-line" data-i="' + idx + '" data-f="qty"></div>' +
+      '<div><label>سعر الشراء</label><input type="number" inputmode="decimal" step="any" value="' + esc(l.cost) + '" data-live="purch-line" data-i="' + idx + '" data-f="cost"></div>' +
+      '<div><label>&nbsp;</label><div class="small muted" style="padding-top:11px">الحالي <b class="num">' + fmt(it.cost) + '</b></div></div></div>' +
+      '<div class="line-sum"><span>إجمالي السطر: <b class="num">' + money(num(l.qty) * num(l.cost)) + '</b></span></div></div>';
+  }).join('');
+  const total = d.lines.reduce((a, l) => a + num(l.qty) * num(l.cost), 0);
+  const sups = Array.from(new Set(db.purchases.map(p => String(p.supplier || '').trim()).filter(Boolean)));
+  return '<button class="backlink" data-act="go" data-href="#/purchases">‹ كل المشتريات</button>' +
+    head('فاتورة مشتريات', 'رقمها عندك <b class="num">' + nextPurchaseNo() + '</b>') +
+    '<div class="card">' +
+    '<div class="field"><label>التاريخ</label><input type="date" value="' + esc(d.date) + '" data-live="purch-head" data-f="date"></div>' +
+    '<div class="field"><label>المورد</label><input value="' + esc(d.supplier) + '" list="supList" placeholder="اسم المورد" data-live="purch-head" data-f="supplier">' +
+    '<datalist id="supList">' + sups.map(s => '<option value="' + esc(s) + '">').join('') + '</datalist></div>' +
+    '<div class="field"><label>رقم فاتورة المورد (اختياري)</label><input value="' + esc(d.supplierInv) + '" data-live="purch-head" data-f="supplierInv"></div>' +
+    '</div>' +
+    '<div class="section">الأصناف</div>' +
+    (d.lines.length ? lineRows : '<div class="card tight center muted small">مفيش أصناف. اضغط «أضف صنف».</div>') +
+    '<div class="btnrow"><button class="btn" data-act="purch-add-line">+ أضف صنف</button>' +
+    '<button class="btn" data-act="purch-new-item">+ صنف جديد</button></div>' +
+    (d.newItemOpen ? '<div class="card"><h3>صنف جديد</h3>' +
+      '<div class="grid2"><div class="field"><label>الكود</label><input value="' + esc(d.ni.code) + '" data-live="ni" data-f="code"></div>' +
+      '<div class="field"><label>الوحدة</label><select data-live="ni" data-f="unit">' + UNITS.map(u => '<option' + (d.ni.unit === u ? ' selected' : '') + '>' + u + '</option>').join('') + '</select></div></div>' +
+      '<div class="field"><label>الاسم *</label><input value="' + esc(d.ni.name) + '" data-live="ni" data-f="name"></div>' +
+      '<div class="field"><label>سعر البيع</label><input type="number" inputmode="decimal" value="' + esc(d.ni.price) + '" data-live="ni" data-f="price"></div>' +
+      '<div class="btnrow"><button class="btn btn-primary" data-act="purch-new-item-save">أضف الصنف للفاتورة</button>' +
+      '<button class="btn btn-ghost" data-act="purch-new-item-cancel">إلغاء</button></div>' +
+      '<div class="tiny muted">التكلفة هتتاخد من سعر الشراء في السطر.</div></div>' : '') +
+    (d.pickerOpen ? itemPickerHTML('purchase') : '') +
+    (d.pickerOpen ? '' : '<div class="totalbar"><span class="lbl">إجمالي الفاتورة</span><span class="amt" id="purch-total">' + money(total) + '</span></div>') +
+    '<div class="card">' +
+    '<div class="field"><label>المدفوع للمورد الآن (اختياري)</label><input type="number" inputmode="decimal" step="any" value="' + esc(d.paid) + '" placeholder="0" data-live="purch-head" data-f="paid"></div>' +
+    '<div class="field"><label>ملاحظات</label><input value="' + esc(d.note) + '" data-live="purch-head" data-f="note"></div>' +
+    '<div class="tiny muted">الحفظ بيزود المخزن، وبيحدّث تكلفة الصنف بآخر سعر شراء.</div>' +
+    '</div>' +
+    '<div class="btnrow"><button class="btn btn-primary btn-block" data-act="purch-save">حفظ الفاتورة</button></div>';
+}
+function nextPurchaseNo() { return 'B-' + pad3(num(db.counters.purchase) + 1); }
+function savePurchase() {
+  if (!draft) return;
+  const d = draft;
+  if (!d.lines.length) return toast('ضيف صنف واحد على الأقل', true);
+  if (d.lines.some(l => num(l.qty) <= 0)) return toast('في سطر كمية صفر', true);
+  if (!String(d.supplier).trim()) return toast('اكتب اسم المورد', true);
+  const no = 'B-' + pad3(num(db.counters.purchase) + 1);
+  db.counters.purchase = num(db.counters.purchase) + 1;
+  const lines = d.lines.map(l => ({ itemId: l.itemId, qty: num(l.qty), cost: num(l.cost) }));
+  const p = { id: uid(), no, date: d.date || todayISO(), supplier: String(d.supplier).trim(), supplierInv: String(d.supplierInv).trim(), note: String(d.note).trim(), lines, paid: num(d.paid), payments: [], void: false, createdAt: new Date().toISOString() };
+  db.purchases.push(p);
+  /* last purchase cost becomes the item cost */
+  lines.forEach(l => {
+    const it = itemById(l.itemId);
+    if (it && num(l.cost) > 0) { it.prevCost = num(it.cost); it.cost = num(l.cost); }
+  });
+  saveDB();
+  draft = null;
+  toast('اتحفظت ' + no + ' والمخزن زاد');
+  go('#/purchase/' + p.id);
+}
+/* ============ DEVICE INTAKE RECEIPTS ============ */
+const PHOTO_DB = {
+  _db: null,
+  open() {
+    return new Promise((res, rej) => {
+      if (this._db) return res(this._db);
+      try {
+        const r = indexedDB.open('almagd-photos', 1);
+        r.onupgradeneeded = () => { if (!r.result.objectStoreNames.contains('p')) r.result.createObjectStore('p'); };
+        r.onsuccess = () => { this._db = r.result; res(this._db); };
+        r.onerror = () => rej(r.error);
+      } catch (e) { rej(e); }
+    });
+  },
+  put(key, val) { return this.open().then(db => new Promise((res, rej) => { const tx = db.transaction('p', 'readwrite'); tx.objectStore('p').put(val, key); tx.oncomplete = () => res(true); tx.onerror = () => rej(tx.error); })); },
+  get(key) { return this.open().then(db => new Promise((res, rej) => { const tx = db.transaction('p', 'readonly'); const rq = tx.objectStore('p').get(key); rq.onsuccess = () => res(rq.result || null); rq.onerror = () => rej(rq.error); })); },
+  del(key) { return this.open().then(db => new Promise((res) => { const tx = db.transaction('p', 'readwrite'); tx.objectStore('p').delete(key); tx.oncomplete = () => res(true); tx.onerror = () => res(false); })); }
+};
+function intakeById(id) { return db.intakes.find(x => x.id === id) || null; }
+function nextIntakeNo() { return 'R-' + pad3(num(db.counters.intake) + 1); }
+function quoteById(id) { return db.quotes.find(x => x.id === id) || null; }
+function nextQuoteNo() { return 'Q-' + pad3(num(db.counters.quote) + 1); }
+function quoteTotal(q) { return (q.lines || []).reduce((a, l) => a + lineTotal(l), 0); }
+function quoteAge(q) { return dayDiff(q.sentDate || q.date, todayISO()); }
+
+ROUTES.intakes = function () {
+  const list = db.intakes.slice().sort((a, b) => String(b.no).localeCompare(String(a.no)));
+  const rows = list.map(x => '<button class="row-item" data-act="go" data-href="#/intake/' + x.id + '">' +
+    '<div class="grow"><div class="name">' + esc(x.no) + ' • ' + esc(x.device || 'جهاز') + '</div>' +
+    '<div class="meta">' + esc(custName(x.customerId)) + ' • <span class="num">' + fmtDate(x.date) + '</span>' + (x.jobNo ? ' • مهمة ' + esc(x.jobNo) : '') + '</div></div>' +
+    '<span class="chev">‹</span></button>').join('');
+  return head('إيصالات استلام الأجهزة', '<span class="num">' + db.intakes.length + '</span> إيصال') +
+    '<div class="btnrow"><button class="btn btn-primary btn-block" data-act="go" data-href="#/intake/new">+ إيصال استلام</button></div>' +
+    (list.length ? '<div class="rows" style="margin-top:12px">' + rows + '</div>' : emptyBox('مفيش إيصالات استلام'));
+};
+
+ROUTES.intake = function (r) {
+  if (r.arg === 'new') { if (!draft || draft.kind !== 'intake') draft = { kind: 'intake', date: todayISO(), customerId: '', device: '', serial: '', accessories: '', condition: '', note: '', photos: [] }; return intakeFormHTML(); }
+  if (r.arg2 === 'edit') { const x = intakeById(r.arg); if (!x) return head('الإيصال مش موجود'); draft = Object.assign({ kind: 'intake', editId: x.id }, x); return intakeFormHTML(); }
+  const x = intakeById(r.arg);
+  if (!x) return head('الإيصال مش موجود') + '<div class="card">' + emptyBox('الإيصال ده مش موجود') + '</div>';
+  return '<button class="backlink" data-act="go" data-href="#/intakes">‹ كل الإيصالات</button>' +
+    head('إيصال استلام <span class="num">' + esc(x.no) + '</span>', '<span class="num">' + fmtDate(x.date) + '</span> • ' + esc(custName(x.customerId))) +
+    '<div class="card tight"><div class="dl">' +
+    '<dt>الجهاز</dt><dd>' + esc(x.device || '—') + '</dd>' +
+    (x.serial ? '<dt>السيريال</dt><dd class="num">' + esc(x.serial) + '</dd>' : '') +
+    (x.accessories ? '<dt>الملحقات</dt><dd>' + esc(x.accessories) + '</dd>' : '') +
+    (x.condition ? '<dt>حالة الجهاز</dt><dd>' + esc(x.condition) + '</dd>' : '') +
+    (x.note ? '<dt>ملاحظات</dt><dd>' + esc(x.note) + '</dd>' : '') +
+    (x.jobNo ? '<dt>المهمة</dt><dd class="num">' + esc(x.jobNo) + '</dd>' : '') +
+    '</div></div>' +
+    '<div class="section">صور الجهاز</div><div class="card tight"><div id="photoBox" class="photo-grid"><span class="small muted">بيتحمّل…</span></div></div>' +
+    '<div class="btnrow"><button class="btn btn-primary" data-act="print-intake" data-id="' + x.id + '">طباعة / PDF</button>' +
+    (x.jobNo ? '<button class="btn" data-act="go" data-href="#/job/' + x.jobNo + '">افتح المهمة</button>' : '<button class="btn btn-ok" data-act="intake-to-job" data-id="' + x.id + '">اعمل مهمة من الإيصال</button>') +
+    '</div>' +
+    '<div class="btnrow"><button class="btn" data-act="go" data-href="#/intake/' + x.id + '/edit">تعديل</button></div>';
+};
+ROUTES.intake.after = function (r) {
+  const x = intakeById(r.arg);
+  if (!x) return;
+  const box = document.getElementById('photoBox');
+  if (!box) return;
+  Promise.all((x.photos || []).map(k => PHOTO_DB.get(k).catch(() => null))).then(list => {
+    const imgs = list.filter(Boolean);
+    box.innerHTML = imgs.length ? imgs.map(src => '<img src="' + src + '" alt="صورة الجهاز" style="width:100%;border-radius:10px;margin-bottom:8px">').join('') : '<span class="small muted">مفيش صور</span>';
+  }).catch(() => { box.innerHTML = '<span class="small muted">مفيش صور</span>'; });
+};
+function intakeFormHTML() {
+  const d = draft;
+  const custOpts = '<option value="">بدون عميل</option>' + db.customers.map(c => '<option value="' + c.id + '"' + (d.customerId === c.id ? ' selected' : '') + '>' + esc(c.name) + (c.phone ? ' • ' + esc(c.phone) : '') + '</option>').join('');
+  const photos = (d.photos || []).map((k, i) => '<div style="position:relative;margin-bottom:8px"><img src="' + k.src + '" style="width:100%;border-radius:10px"><button type="button" class="btn btn-sm btn-danger" data-act="intake-photo-del" data-i="' + i + '" style="position:absolute;top:6px;left:6px">حذف</button></div>').join('');
+  return '<button class="backlink" data-act="go" data-href="' + (d.editId ? '#/intake/' + d.editId : '#/intakes') + '">‹ رجوع</button>' +
+    head(d.editId ? 'تعديل إيصال' : 'إيصال استلام جهاز', d.editId ? '' : 'رقمه <b class="num">' + nextIntakeNo() + '</b>') +
+    '<div class="card">' +
+    '<div class="field"><label>التاريخ</label><input type="date" value="' + esc(d.date) + '" data-live="intake-head" data-f="date"></div>' +
+    '<div class="field"><label>العميل</label><select data-live="intake-head" data-f="customerId">' + custOpts + '</select></div>' +
+    '<div class="field"><label>الجهاز *</label><input value="' + esc(d.device) + '" placeholder="طابعة HP 1102" data-live="intake-head" data-f="device"></div>' +
+    '<div class="field"><label>السيريال</label><input value="' + esc(d.serial) + '" data-live="intake-head" data-f="serial"></div>' +
+    '<div class="field"><label>الملحقات اللي اتسلمت معاه</label><input value="' + esc(d.accessories) + '" placeholder="كابل، درج ورق، تونر" data-live="intake-head" data-f="accessories"></div>' +
+    '<div class="field"><label>حالة الجهاز عند الاستلام</label><textarea data-live="intake-head" data-f="condition">' + esc(d.condition) + '</textarea></div>' +
+    '<div class="field"><label>ملاحظات</label><input value="' + esc(d.note) + '" data-live="intake-head" data-f="note"></div>' +
+    '</div>' +
+    '<div class="section">صور (اختياري)</div>' +
+    (photos || '<div class="card tight small muted">مفيش صور. تقدر تصور الجهاز من الكاميرا.</div>') +
+    '<input type="file" accept="image/*" capture="environment" id="intakePhoto" data-change="intake-photo" style="margin-bottom:10px">' +
+    '<div class="tiny muted" style="margin-bottom:10px">الصور بتتحفظ على التليفون في مساحة منفصلة عن بيانات الحسابات، ومش بتحمّل الفواتير.</div>' +
+    '<div class="btnrow"><button class="btn btn-primary btn-block" data-act="intake-save">حفظ الإيصال</button></div>';
+}
+function saveIntake() {
+  if (!draft) return;
+  const d = draft;
+  if (!String(d.device).trim()) return toast('اكتب اسم الجهاز', true);
+  const photos = (d.photos || []).filter(p => p.key).map(p => p.key);
+  if (d.editId) {
+    const x = intakeById(d.editId);
+    Object.assign(x, { date: d.date, customerId: d.customerId, device: d.device.trim(), serial: d.serial.trim(), accessories: d.accessories.trim(), condition: d.condition.trim(), note: d.note.trim(), photos });
+    saveDB(); draft = null; toast('اتعدل الإيصال'); go('#/intake/' + x.id); return;
+  }
+  const no = 'R-' + pad3(num(db.counters.intake) + 1);
+  db.counters.intake = num(db.counters.intake) + 1;
+  const x = { id: uid(), no, date: d.date || todayISO(), customerId: d.customerId, device: d.device.trim(), serial: d.serial.trim(), accessories: d.accessories.trim(), condition: d.condition.trim(), note: d.note.trim(), photos, jobNo: '', createdAt: new Date().toISOString() };
+  db.intakes.push(x);
+  saveDB(); draft = null; toast('اتحفظ الإيصال ' + no); go('#/intake/' + x.id);
+}
+
+/* ============ QUOTATIONS ============ */
+function newQuoteDraft() { return { kind: 'quote', date: todayISO(), customerId: '', site: '', note: '', validDays: '7', lines: [], pickerOpen: false, pickerQ: '' }; }
+ROUTES.quotes = function () {
+  const f = ROUTES.quotes.f || '';
+  let list = db.quotes.slice();
+  if (f === 'open') list = list.filter(q => q.status === 'مفتوح');
+  else if (f === 'accepted') list = list.filter(q => q.status === 'مقبول');
+  else if (f === 'rejected') list = list.filter(q => q.status === 'مرفوض');
+  list.sort((a, b) => String(b.no).localeCompare(String(a.no)));
+  const open = db.quotes.filter(q => q.status === 'مفتوح');
+  const rows = list.map(q => {
+    const age = quoteAge(q);
+    const st = q.status === 'مقبول' ? '<span class="chip chip-ok">مقبول</span>' : q.status === 'مرفوض' ? '<span class="chip chip-mute">مرفوض</span>' : '<span class="chip chip-warn">مفتوح</span>';
+    return '<button class="row-item" data-act="go" data-href="#/quote/' + q.id + '">' +
+      '<div class="grow"><div class="name">' + esc(q.no) + ' • ' + esc(custName(q.customerId)) + '</div>' +
+      '<div class="meta"><span class="num">' + fmtDate(q.date) + '</span>' + (q.status === 'مفتوح' ? ' • من <span class="num">' + fmt(age) + '</span> يوم' : '') + (q.convertedTo ? ' • اتحول لـ ' + esc(q.convertedTo) : '') + '</div></div>' +
+      '<div class="end"><div class="big num">' + money(quoteTotal(q)) + '</div></div>' + st + '</button>';
+  }).join('');
+  return head('عروض الأسعار', open.length + ' عرض مستني رد') +
+    '<div class="pill-list">' +
+    [['', 'الكل'], ['open', 'مستني رد (' + fmt(open.length) + ')'], ['accepted', 'مقبول'], ['rejected', 'مرفوض']]
+      .map(p => '<button class="' + (f === p[0] ? 'on' : '') + '" data-act="quote-filter" data-f="' + p[0] + '">' + p[1] + '</button>').join('') + '</div>' +
+    '<div class="btnrow"><button class="btn btn-primary btn-block" data-act="go" data-href="#/quote/new">+ عرض سعر جديد</button></div>' +
+    (list.length ? '<div class="rows" style="margin-top:12px">' + rows + '</div>' : emptyBox('مفيش عروض أسعار'));
+};
+ROUTES.quote = function (r) {
+  if (r.arg === 'new') { if (!draft || draft.kind !== 'quote') draft = newQuoteDraft(); return quoteFormHTML(); }
+  const q = quoteById(r.arg);
+  if (!q) return head('العرض مش موجود') + '<div class="card">' + emptyBox('عرض السعر ده مش موجود') + '</div>';
+  const lines = q.lines.map((l, i) => {
+    const it = itemById(l.itemId) || { name: 'صنف محذوف' };
+    return '<tr><td class="num">' + (i + 1) + '</td><td>' + esc(it.name) + '</td><td class="n">' + fmt(l.qty) + '</td><td class="n">' + fmt(l.price) + '</td><td class="n">' + fmt(l.disc) + '</td><td class="n">' + fmt(lineTotal(l)) + '</td></tr>';
+  }).join('');
+  return '<button class="backlink" data-act="go" data-href="#/quotes">‹ كل العروض</button>' +
+    head('عرض سعر <span class="num">' + esc(q.no) + '</span>', '<span class="num">' + fmtDate(q.date) + '</span> • ' + esc(custName(q.customerId))) +
+    '<div class="card" style="padding:8px 10px"><table class="tbl"><thead><tr><th>#</th><th>الصنف</th><th class="n">كمية</th><th class="n">سعر</th><th class="n">خصم</th><th class="n">إجمالي</th></tr></thead><tbody>' + lines + '</tbody></table></div>' +
+    '<div class="card tight">' + row2('<b>الإجمالي</b>', '<b class="num">' + money(quoteTotal(q)) + '</b>') +
+    row2('صالح لمدة', '<span class="num">' + fmt(q.validDays) + '</span> يوم') +
+    row2('الحالة', esc(q.status)) + (q.convertedTo ? row2('اتحول لـ', '<span class="num">' + esc(q.convertedTo) + '</span>') : '') + '</div>' +
+    '<div class="btnrow"><button class="btn btn-primary" data-act="print-quote" data-id="' + q.id + '">طباعة / PDF</button>' +
+    '<button class="btn" data-act="quote-sent" data-id="' + q.id + '">اتبعت للعميل</button></div>' +
+    '<div class="btnrow"><button class="btn btn-block" data-act="share-quote" data-id="' + q.id + '">إرسال على واتساب</button></div>' +
+    (q.status === 'مفتوح' && !q.convertedTo ?
+      '<div class="section">العميل وافق؟</div><div class="btnrow">' +
+      '<button class="btn btn-ok" data-act="quote-to-sale" data-id="' + q.id + '">اتحول لفاتورة بيع</button>' +
+      '<button class="btn" data-act="quote-to-job" data-id="' + q.id + '">اتحول لمهمة</button></div>' +
+      '<div class="btnrow"><button class="btn btn-danger btn-block" data-act="quote-reject" data-id="' + q.id + '">العميل رفض</button></div>' : '') +
+    (q.convertedTo ? '<div class="info-box">اتحول لـ ' + esc(q.convertedTo) + ' — تقدر تفتحه من السجل.</div>' : '');
+};
+function quoteFormHTML() {
+  const d = draft;
+  const lineRows = d.lines.map((l, idx) => {
+    const it = itemById(l.itemId) || { name: '؟', code: '' };
+    return '<div class="line-edit"><div class="top"><div class="nm">' + esc(it.name) + '</div>' +
+      '<button class="btn btn-sm btn-danger" data-act="quote-del-line" data-i="' + idx + '">حذف</button></div>' +
+      '<div class="qty"><div><label>الكمية</label><input type="number" inputmode="decimal" step="any" value="' + esc(l.qty) + '" data-live="quote-line" data-i="' + idx + '" data-f="qty"></div>' +
+      '<div><label>السعر</label><input type="number" inputmode="decimal" step="any" value="' + esc(l.price) + '" data-live="quote-line" data-i="' + idx + '" data-f="price"></div>' +
+      '<div><label>الخصم</label><input type="number" inputmode="decimal" step="any" value="' + esc(l.disc) + '" data-live="quote-line" data-i="' + idx + '" data-f="disc"></div></div>' +
+      '<div class="line-sum"><span>الإجمالي: <b class="num">' + money(lineTotal(l)) + '</b></span></div></div>';
+  }).join('');
+  const total = d.lines.reduce((a, l) => a + lineTotal(l), 0);
+  const custOpts = '<option value="">بدون عميل</option>' + db.customers.map(c => '<option value="' + c.id + '"' + (d.customerId === c.id ? ' selected' : '') + '>' + esc(c.name) + '</option>').join('');
+  return '<button class="backlink" data-act="go" data-href="#/quotes">‹ كل العروض</button>' +
+    head('عرض سعر جديد', 'رقمه <b class="num">' + nextQuoteNo() + '</b>') +
+    '<div class="card">' +
+    '<div class="field"><label>التاريخ</label><input type="date" value="' + esc(d.date) + '" data-live="quote-head" data-f="date"></div>' +
+    '<div class="field"><label>العميل</label><select data-live="quote-head" data-f="customerId">' + custOpts + '</select></div>' +
+    '<div class="field"><label>الموقع / الفرع</label><input value="' + esc(d.site) + '" data-live="quote-head" data-f="site"></div>' +
+    '<div class="field"><label>صالح لمدة (يوم)</label><input type="number" inputmode="numeric" value="' + esc(d.validDays) + '" data-live="quote-head" data-f="validDays"></div>' +
+    '</div>' +
+    '<div class="section">الأصناف</div>' + (d.lines.length ? lineRows : '<div class="card tight center muted small">مفيش أصناف</div>') +
+    '<button class="btn btn-block" data-act="quote-add-line">+ أضف صنف</button>' +
+    (d.pickerOpen ? itemPickerHTML('quote') : '') +
+    (d.pickerOpen ? '' : '<div class="totalbar"><span class="lbl">إجمالي العرض</span><span class="amt" id="quote-total">' + money(total) + '</span></div>') +
+    '<div class="card"><div class="field"><label>ملاحظات</label><input value="' + esc(d.note) + '" data-live="quote-head" data-f="note"></div></div>' +
+    '<div class="btnrow"><button class="btn btn-primary btn-block" data-act="quote-save">حفظ العرض</button></div>';
+}
+function saveQuote() {
+  if (!draft) return;
+  const d = draft;
+  if (!d.lines.length) return toast('ضيف صنف واحد على الأقل', true);
+  const no = 'Q-' + pad3(num(db.counters.quote) + 1);
+  db.counters.quote = num(db.counters.quote) + 1;
+  const q = { id: uid(), no, date: d.date || todayISO(), customerId: d.customerId, site: String(d.site).trim(), note: String(d.note).trim(), validDays: num(d.validDays) || 7, status: 'مفتوح', sentDate: d.date || todayISO(), convertedTo: '', lines: d.lines.map(l => ({ itemId: l.itemId, qty: num(l.qty), price: num(l.price), disc: num(l.disc) })), createdAt: new Date().toISOString() };
+  db.quotes.push(q);
+  saveDB(); draft = null; toast('اتحفظ العرض ' + no); go('#/quote/' + q.id);
+}
+function quoteToSale(q) {
+  const no = bumpInvoice();
+  const sale = { id: uid(), no, date: todayISO(), customerId: q.customerId, site: q.site || '', note: 'من عرض سعر ' + q.no, lines: q.lines.map(l => ({ itemId: l.itemId, qty: num(l.qty), price: num(l.price), disc: num(l.disc) })), void: false, createdAt: new Date().toISOString() };
+  db.sales.push(sale);
+  q.status = 'مقبول'; q.convertedTo = no;
+  saveDB();
+  return no;
+}
+function quoteToJob(q) {
+  const no = bumpJob();
+  const job = { id: uid(), no, date: todayISO(), type: 'صيانة طابعة', customerId: q.customerId, site: q.site || '', model: '', serial: '', desc: 'من عرض سعر ' + q.no, status: 'مفتوحة', labor: 0, note: q.note || '', parts: q.lines.map(l => ({ itemId: l.itemId, qty: num(l.qty), price: num(l.price) })), blackMeter: '', colorMeter: '', void: false, createdAt: new Date().toISOString() };
+  db.jobs.push(job);
+  q.status = 'مقبول'; q.convertedTo = no;
+  saveDB();
+  return no;
+}
+/* ============ MAINTENANCE CONTRACTS ============ */
+function addDaysISO(iso, days) {
+  const p = String(iso).split('-');
+  const d = new Date(parseInt(p[0], 10), parseInt(p[1], 10) - 1, parseInt(p[2], 10));
+  d.setDate(d.getDate() + num(days));
+  return isoOf(d);
+}
+function contractById(id) { return db.contracts.find(c => c.id === id) || null; }
+function nextContractNo() { return 'M-' + pad3(num(db.counters.contract) + 1); }
+function contractApptFor(c) {
+  return db.appointments.filter(a => a.contractId === c.id && a.status === 'قادم').sort((x, y) => String(x.date).localeCompare(String(y.date)))[0] || null;
+}
+function scheduleContractVisit(c) {
+  const date = c.nextVisit || c.start || todayISO();
+  const exists = db.appointments.find(a => a.contractId === c.id && a.date === date && a.status === 'قادم');
+  if (exists) return exists;
+  const a = { id: uid(), date, time: '', customerId: c.customerId, type: 'زيارة صيانة', what: 'صيانة دورية — عقد ' + c.no, place: c.devices || '', note: '', status: 'قادم', reminded: false, contractId: c.id, createdAt: new Date().toISOString() };
+  db.appointments.push(a);
+  return a;
+}
+function advanceContract(c) {
+  const step = num(c.cadenceDays) || 30;
+  let base = c.nextVisit || c.start || todayISO();
+  let guard = 0;
+  do { base = addDaysISO(base, step); guard++; } while (base <= todayISO() && guard < 60);
+  c.nextVisit = base;
+  scheduleContractVisit(c);
+  saveDB();
+}
+ROUTES.contracts = function () {
+  const list = db.contracts.slice().sort((a, b) => String(a.nextVisit || '').localeCompare(String(b.nextVisit || '')));
+  const rows = list.map(c => {
+    const ap = contractApptFor(c);
+    return '<button class="row-item" data-act="go" data-href="#/contract/' + c.id + '">' +
+      '<div class="grow"><div class="name">' + esc(c.no) + ' • ' + esc(custName(c.customerId)) + '</div>' +
+      '<div class="meta">' + (c.devices ? esc(c.devices) + ' • ' : '') + 'الزيارة الجاية <span class="num">' + fmtDate(c.nextVisit || c.start) + '</span>' + (ap ? ' • في المواعيد' : ' • مش مجدولة') + '</div></div>' +
+      '<span class="chip ' + (c.active ? 'chip-ok' : 'chip-mute') + '">' + (c.active ? 'شغال' : 'موقوف') + '</span></button>';
+  }).join('');
+  return head('عقود الصيانة', '<span class="num">' + db.contracts.filter(c => c.active).length + '</span> عقد شغال') +
+    '<div class="btnrow"><button class="btn btn-primary btn-block" data-act="go" data-href="#/contract/new">+ عقد صيانة</button></div>' +
+    (list.length ? '<div class="rows" style="margin-top:12px">' + rows + '</div>' : emptyBox('مفيش عقود صيانة'));
+};
+ROUTES.contract = function (r) {
+  if (r.arg === 'new') { if (!draft || draft.kind !== 'contract') draft = { kind: 'contract', customerId: '', devices: '', start: todayISO(), cadenceDays: '30', price: '', note: '' }; return contractFormHTML(); }
+  if (r.arg2 === 'edit') { const c = contractById(r.arg); if (!c) return head('العقد مش موجود'); draft = Object.assign({ kind: 'contract', editId: c.id }, c); return contractFormHTML(); }
+  const c = contractById(r.arg);
+  if (!c) return head('العقد مش موجود') + '<div class="card">' + emptyBox('العقد ده مش موجود') + '</div>';
+  const ap = contractApptFor(c);
+  const visits = db.appointments.filter(a => a.contractId === c.id && a.status === 'تم').sort((x, y) => String(y.date).localeCompare(String(x.date)));
+  return '<button class="backlink" data-act="go" data-href="#/contracts">‹ كل العقود</button>' +
+    head('عقد <span class="num">' + esc(c.no) + '</span>', esc(custName(c.customerId)) + ' • كل <span class="num">' + fmt(c.cadenceDays) + '</span> يوم') +
+    '<div class="card tight"><div class="dl">' +
+    '<dt>البداية</dt><dd class="num">' + fmtDate(c.start) + '</dd>' +
+    '<dt>الزيارة الجاية</dt><dd class="num">' + fmtDate(c.nextVisit || c.start) + '</dd>' +
+    (c.devices ? '<dt>الأجهزة</dt><dd>' + esc(c.devices) + '</dd>' : '') +
+    (num(c.price) ? '<dt>قيمة العقد</dt><dd class="num">' + money(c.price) + '</dd>' : '') +
+    '<dt>الحالة</dt><dd>' + (c.active ? 'شغال' : 'موقوف') + '</dd>' +
+    (c.note ? '<dt>ملاحظات</dt><dd>' + esc(c.note) + '</dd>' : '') +
+    '</div></div>' +
+    (ap ? '<div class="info-box">الزيارة الجاية متسجلة في المواعيد يوم <b class="num">' + fmtDate(ap.date) + '</b>.</div>'
+      : '<div class="note-box">مفيش زيارة مجدولة. اضغط «جدول الزيارة الجاية».</div>') +
+    '<div class="btnrow"><button class="btn btn-primary" data-act="contract-schedule" data-id="' + c.id + '">جدول الزيارة الجاية</button>' +
+    (ap ? '<button class="btn" data-act="go" data-href="#/appt/' + ap.id + '">افتح الموعد</button>' : '') + '</div>' +
+    '<div class="btnrow"><button class="btn" data-act="go" data-href="#/contract/' + c.id + '/edit">تعديل</button>' +
+    '<button class="btn ' + (c.active ? 'btn-danger' : 'btn-ok') + '" data-act="contract-toggle" data-id="' + c.id + '">' + (c.active ? 'إيقاف العقد' : 'تشغيل العقد') + '</button></div>' +
+    '<div class="section">زيارات تمت</div>' +
+    (visits.length ? '<div class="rows">' + visits.map(v => '<button class="row-item" data-act="go" data-href="#/appt/' + v.id + '"><div class="grow"><div class="name"><span class="num">' + fmtDate(v.date) + '</span></div><div class="meta">' + esc(v.what) + '</div></div><span class="chev">‹</span></button>').join('') + '</div>' : '<div class="small muted">مفيش زيارات مكتملة لسه</div>');
+};
+function contractFormHTML() {
+  const d = draft;
+  const custOpts = '<option value="">اختار العميل</option>' + db.customers.map(c => '<option value="' + c.id + '"' + (d.customerId === c.id ? ' selected' : '') + '>' + esc(c.name) + '</option>').join('');
+  const cad = [['7', 'كل أسبوع'], ['15', 'كل 15 يوم'], ['30', 'كل شهر'], ['60', 'كل شهرين'], ['90', 'كل 3 شهور'], ['180', 'كل 6 شهور']];
+  return '<button class="backlink" data-act="go" data-href="' + (d.editId ? '#/contract/' + d.editId : '#/contracts') + '">‹ رجوع</button>' +
+    head(d.editId ? 'تعديل عقد' : 'عقد صيانة جديد', d.editId ? '' : 'رقمه <b class="num">' + nextContractNo() + '</b>') +
+    '<div class="card">' +
+    '<div class="field"><label>العميل *</label><select data-live="contract-head" data-f="customerId">' + custOpts + '</select></div>' +
+    '<div class="field"><label>الأجهزة المشمولة</label><input value="' + esc(d.devices) + '" placeholder="طابعة HP 1102 + Canon 6030" data-live="contract-head" data-f="devices"></div>' +
+    '<div class="grid2"><div class="field"><label>تاريخ البداية</label><input type="date" value="' + esc(d.start) + '" data-live="contract-head" data-f="start"></div>' +
+    '<div class="field"><label>قيمة العقد (اختياري)</label><input type="number" inputmode="decimal" value="' + esc(d.price) + '" data-live="contract-head" data-f="price"></div></div>' +
+    '<div class="field"><label>تكرار الزيارة</label><select data-live="contract-head" data-f="cadenceDays">' + cad.map(x => '<option value="' + x[0] + '"' + (String(d.cadenceDays) === x[0] ? ' selected' : '') + '>' + x[1] + '</option>').join('') + '</select></div>' +
+    '<div class="field"><label>ملاحظات</label><input value="' + esc(d.note) + '" data-live="contract-head" data-f="note"></div>' +
+    '<div class="tiny muted">أول زيارة بتتحجز في تاريخ البداية، وكل مرة تقفل زيارة البرنامج بيحجز اللي بعدها لوحده في المواعيد.</div>' +
+    '</div>' +
+    '<div class="btnrow"><button class="btn btn-primary btn-block" data-act="contract-save">حفظ العقد</button></div>';
+}
+function saveContract() {
+  if (!draft) return;
+  const d = draft;
+  if (!d.customerId) return toast('اختار العميل', true);
+  if (d.editId) {
+    const c = contractById(d.editId);
+    Object.assign(c, { customerId: d.customerId, devices: d.devices.trim(), start: d.start, cadenceDays: num(d.cadenceDays) || 30, price: num(d.price), note: d.note.trim() });
+    saveDB(); draft = null; toast('اتعدل العقد'); go('#/contract/' + c.id); return;
+  }
+  const no = 'M-' + pad3(num(db.counters.contract) + 1);
+  db.counters.contract = num(db.counters.contract) + 1;
+  const c = { id: uid(), no, customerId: d.customerId, devices: d.devices.trim(), start: d.start || todayISO(), cadenceDays: num(d.cadenceDays) || 30, price: num(d.price), note: d.note.trim(), active: true, nextVisit: d.start || todayISO(), createdAt: new Date().toISOString() };
+  db.contracts.push(c);
+  scheduleContractVisit(c);
+  saveDB(); draft = null; toast('اتحفظ العقد ' + no + ' والزيارة اتحجزت'); go('#/contract/' + c.id);
+}
+
+/* ============ CUSTOMER DEVICES ============ */
+function deviceById(id) { return db.devices.find(d => d.id === id) || null; }
+function devicesOf(customerId) { return db.devices.filter(d => d.customerId === customerId); }
+function deviceHistory(dev) {
+  const serial = String(dev.serial || '').trim().toUpperCase();
+  const jobs = serial ? db.jobs.filter(j => String(j.serial || '').trim().toUpperCase() === serial) : [];
+  const intakes = serial ? db.intakes.filter(x => String(x.serial || '').trim().toUpperCase() === serial) : [];
+  const warranties = serial ? db.warranties.filter(w => String(w.serial || '').trim().toUpperCase() === serial) : [];
+  return { jobs, intakes, warranties };
+}
+ROUTES.devices = function (r) {
+  const cid = r.arg || '';
+  const list = cid ? devicesOf(cid) : db.devices.slice();
+  const rows = list.map(d => '<button class="row-item" data-act="go" data-href="#/device/' + d.id + '">' +
+    '<div class="grow"><div class="name">' + esc(d.device || 'جهاز') + '</div>' +
+    '<div class="meta">' + esc(custName(d.customerId)) + (d.serial ? ' • <span class="num">' + esc(d.serial) + '</span>' : '') + (d.installDate ? ' • <span class="num">' + fmtDate(d.installDate) + '</span>' : '') + '</div></div>' +
+    '<span class="chev">‹</span></button>').join('');
+  return '<button class="backlink" data-act="go" data-href="' + (cid ? '#/customer/' + cid : '#/more') + '">‹ رجوع</button>' +
+    head('أجهزة العملاء', '<span class="num">' + list.length + '</span> جهاز') +
+    '<div class="btnrow"><button class="btn btn-primary btn-block" data-act="go" data-href="#/device/new' + (cid ? '?c=' + cid : '') + '">+ جهاز جديد</button></div>' +
+    (list.length ? '<div class="rows" style="margin-top:12px">' + rows + '</div>' : emptyBox('مفيش أجهزة مسجلة'));
+};
+ROUTES.device = function (r) {
+  if (r.arg === 'new') { if (!draft || draft.kind !== 'device') draft = { kind: 'device', customerId: (qVal(r.q, 'c') || r.arg2 || ''), device: '', model: '', serial: '', installDate: todayISO(), note: '' }; return deviceFormHTML(); }
+  if (r.arg2 === 'edit') { const d = deviceById(r.arg); if (!d) return head('الجهاز مش موجود'); draft = Object.assign({ kind: 'device', editId: d.id }, d); return deviceFormHTML(); }
+  const d = deviceById(r.arg);
+  if (!d) return head('الجهاز مش موجود') + '<div class="card">' + emptyBox('الجهاز ده مش موجود') + '</div>';
+  const h = deviceHistory(d);
+  const jobRows = h.jobs.sort((a, b) => String(b.date).localeCompare(String(a.date))).map(j => '<button class="row-item" data-act="go" data-href="#/job/' + j.no + '"><div class="grow"><div class="name">' + esc(j.no) + ' • ' + esc(j.type) + '</div><div class="meta"><span class="num">' + fmtDate(j.date) + '</span> • ' + esc(j.status) + (num(j.blackMeter) ? ' • عداد أسود <span class="num">' + fmt(j.blackMeter) + '</span>' : '') + '</div></div><span class="chev">‹</span></button>').join('');
+  const inRows = h.intakes.sort((a, b) => String(b.date).localeCompare(String(a.date))).map(x => '<button class="row-item" data-act="go" data-href="#/intake/' + x.id + '"><div class="grow"><div class="name">' + esc(x.no) + '</div><div class="meta"><span class="num">' + fmtDate(x.date) + '</span> • ' + esc((x.condition || '').slice(0, 40)) + '</div></div><span class="chev">‹</span></button>').join('');
+  const wRows = h.warranties.map(w => { const i = warrantyInfo(w); return '<button class="row-item" data-act="go" data-href="#/warranty/' + w.id + '"><div class="grow"><div class="name">ضمان لحد <span class="num">' + fmtDate(i.end) + '</span></div><div class="meta">' + esc(i.label) + '</div></div><span class="chev">‹</span></button>'; }).join('');
+  return '<button class="backlink" data-act="go" data-href="#/customer/' + d.customerId + '">‹ ' + esc(custName(d.customerId)) + '</button>' +
+    head(esc(d.device || 'جهاز'), (d.model ? esc(d.model) + ' • ' : '') + (d.serial ? '<span class="num">' + esc(d.serial) + '</span>' : '')) +
+    '<div class="card tight"><div class="dl">' +
+    '<dt>العميل</dt><dd>' + esc(custName(d.customerId)) + '</dd>' +
+    (d.installDate ? '<dt>تاريخ التركيب</dt><dd class="num">' + fmtDate(d.installDate) + '</dd>' : '') +
+    (d.model ? '<dt>الموديل</dt><dd>' + esc(d.model) + '</dd>' : '') +
+    (d.serial ? '<dt>السيريال</dt><dd class="num">' + esc(d.serial) + '</dd>' : '') +
+    (d.note ? '<dt>ملاحظات</dt><dd>' + esc(d.note) + '</dd>' : '') +
+    '</div></div>' +
+    '<div class="section">المهام على الجهاز</div>' + (jobRows ? '<div class="rows">' + jobRows + '</div>' : '<div class="small muted">مفيش مهام بسيريال الجهاز ده</div>') +
+    '<div class="section">إيصالات الاستلام</div>' + (inRows ? '<div class="rows">' + inRows + '</div>' : '<div class="small muted">مفيش</div>') +
+    '<div class="section">الضمان</div>' + (wRows ? '<div class="rows">' + wRows + '</div>' : '<div class="small muted">مفيش ضمان مسجل</div>') +
+    '<div class="btnrow"><button class="btn" data-act="go" data-href="#/device/' + d.id + '/edit">تعديل</button></div>';
+};
+function deviceFormHTML() {
+  const d = draft;
+  const custOpts = '<option value="">اختار العميل</option>' + db.customers.map(c => '<option value="' + c.id + '"' + (d.customerId === c.id ? ' selected' : '') + '>' + esc(c.name) + '</option>').join('');
+  return '<button class="backlink" data-act="go" data-href="' + (d.editId ? '#/device/' + d.editId : '#/devices') + '">‹ رجوع</button>' +
+    head(d.editId ? 'تعديل جهاز' : 'جهاز جديد') +
+    '<div class="card">' +
+    '<div class="field"><label>العميل *</label><select data-live="device-head" data-f="customerId">' + custOpts + '</select></div>' +
+    '<div class="field"><label>الجهاز *</label><input value="' + esc(d.device) + '" placeholder="طابعة HP 1102" data-live="device-head" data-f="device"></div>' +
+    '<div class="grid2"><div class="field"><label>الموديل</label><input value="' + esc(d.model) + '" data-live="device-head" data-f="model"></div>' +
+    '<div class="field"><label>السيريال</label><input value="' + esc(d.serial) + '" data-live="device-head" data-f="serial"></div></div>' +
+    '<div class="field"><label>تاريخ التركيب</label><input type="date" value="' + esc(d.installDate) + '" data-live="device-head" data-f="installDate"></div>' +
+    '<div class="field"><label>ملاحظات</label><input value="' + esc(d.note) + '" data-live="device-head" data-f="note"></div>' +
+    '<div class="tiny muted">المهام وإيصالات الاستلام والضمان بتتربط بالجهاز عن طريق السيريال.</div>' +
+    '</div>' +
+    '<div class="btnrow"><button class="btn btn-primary btn-block" data-act="device-save">حفظ الجهاز</button></div>';
+}
+function saveDevice() {
+  if (!draft) return;
+  const d = draft;
+  if (!d.customerId) return toast('اختار العميل', true);
+  if (!String(d.device).trim()) return toast('اكتب اسم الجهاز', true);
+  if (d.editId) {
+    Object.assign(deviceById(d.editId), { customerId: d.customerId, device: d.device.trim(), model: d.model.trim(), serial: d.serial.trim(), installDate: d.installDate, note: d.note.trim() });
+    saveDB(); draft = null; toast('اتعدل الجهاز'); go('#/device/' + d.editId); return;
+  }
+  const dev = { id: uid(), customerId: d.customerId, device: d.device.trim(), model: d.model.trim(), serial: d.serial.trim(), installDate: d.installDate, note: d.note.trim(), createdAt: new Date().toISOString() };
+  db.devices.push(dev);
+  saveDB(); draft = null; toast('اتحفظ الجهاز'); go('#/device/' + dev.id);
+}
+
+/* ============ SHARE (WhatsApp / share sheet) ============ */
+function waPhone(raw) {
+  let s = arDigits(raw).replace(/[^\d+]/g, '');
+  if (s.startsWith('+')) s = s.slice(1);
+  if (s.startsWith('00')) s = s.slice(2);
+  if (s.startsWith('0')) s = '20' + s.slice(1);
+  else if (s.length === 10 && s.startsWith('1')) s = '20' + s;
+  return s;
+}
+function shareText(title, text, phone) {
+  const nav = navigator;
+  if (nav.share) {
+    nav.share({ title: title, text: text }).catch(() => {});
+    return;
+  }
+  const p = phone ? waPhone(phone) : '';
+  const url = 'https://wa.me/' + p + '?text=' + encodeURIComponent(text);
+  window.open(url, '_blank');
+}
+function saleShareText(s) {
+  const lines = s.lines.map(l => {
+    const it = itemById(l.itemId) || { name: '—' };
+    return '• ' + it.name + ' × ' + fmt(l.qty) + ' = ' + fmt(lineTotal(l)) + ' ج';
+  }).join('\n');
+  const total = saleTotal(s), paid = salePaid(s), due = total - paid;
+  return 'فاتورة ' + s.no + '\n' + db.settings.biz + '\n' + db.settings.owner + ' — ' + db.settings.phone + '\n' +
+    'التاريخ: ' + fmtDate(s.date) + '\n' + 'العميل: ' + custName(s.customerId) + '\n\n' + lines + '\n\n' +
+    'الإجمالي: ' + money(total) + (paid ? '\nالمدفوع: ' + money(paid) : '') + (due > 0.009 ? '\nالباقي: ' + money(due) : '') +
+    '\n\nشكراً لتعاملكم مع المجد جروب';
+}
+function quoteShareText(q) {
+  const lines = q.lines.map(l => {
+    const it = itemById(l.itemId) || { name: '—' };
+    return '• ' + it.name + ' × ' + fmt(l.qty) + ' = ' + fmt(lineTotal(l)) + ' ج';
+  }).join('\n');
+  return 'عرض سعر ' + q.no + '\n' + db.settings.biz + '\n' + db.settings.owner + ' — ' + db.settings.phone + '\n' +
+    'التاريخ: ' + fmtDate(q.date) + '\n' + 'العميل: ' + custName(q.customerId) + '\n\n' + lines + '\n\n' +
+    'الإجمالي: ' + money(quoteTotal(q)) + '\nالعرض ساري ' + fmt(q.validDays) + ' يوم.\n\nشكراً لتعاملكم مع المجد جروب';
+}
+/* ============ PROFIT & MONTH-END REPORT ============ */
+function costKnown(it) { return !!it && num(it.cost) > 0; }
+function saleStats(s) {
+  let rev = 0, cost = 0, unknown = 0;
+  (s.lines || []).forEach(l => {
+    rev += lineTotal(l);
+    const it = itemById(l.itemId);
+    if (costKnown(it)) cost += num(l.qty) * num(it.cost); else unknown++;
+  });
+  return { rev, cost, profit: rev - cost, unknown };
+}
+function jobStats(j) {
+  let rev = jobTotal(j), cost = 0, unknown = 0;
+  (j.parts || []).forEach(p => {
+    const it = itemById(p.itemId);
+    if (costKnown(it)) cost += num(p.qty) * num(it.cost); else unknown++;
+  });
+  return { rev, cost, profit: rev - cost, unknown };
+}
+function monthStats(mk) {
+  let sales = 0, returns = 0, cogs = 0, unknownLines = 0;
+  let jobsRev = 0, jobsCost = 0, unknownParts = 0;
+  let expenses = 0, purchases = 0, collections = 0, supplierPaid = 0;
+  activeSales().forEach(s => {
+    if (monthKey(s.date) !== mk) return;
+    const st = saleStats(s);
+    sales += st.rev; cogs += st.cost; unknownLines += st.unknown;
+  });
+  db.returns.forEach(r => { if (monthKey(r.date) === mk) returns += num(r.value); });
+  activeJobs().forEach(j => {
+    if (monthKey(j.date) !== mk) return;
+    const st = jobStats(j);
+    jobsRev += st.rev; jobsCost += st.cost; unknownParts += st.unknown;
+  });
+  db.expenses.forEach(e => { if (monthKey(e.date) === mk) expenses += num(e.amount); });
+  db.purchases.forEach(p => {
+    if (p.void) return;
+    if (monthKey(p.date) === mk) purchases += purchaseTotal(p);
+    const paid = num(p.paid) + (p.payments || []).filter(x => monthKey(x.date) === mk).reduce((a, x) => a + num(x.amount), 0);
+    if (monthKey(p.date) === mk) supplierPaid += num(p.paid);
+    (p.payments || []).forEach(x => { if (monthKey(x.date) === mk) supplierPaid += num(x.amount); });
+  });
+  db.payments.forEach(p => { if (monthKey(p.date) === mk) collections += num(p.amount); });
+  const netSales = sales - returns;
+  const grossProfit = netSales - cogs;
+  const jobsProfit = jobsRev - jobsCost;
+  const net = grossProfit + jobsProfit - expenses;
+  let custDue = 0;
+  db.customers.forEach(c => { const d = customerDue(c.id); if (d > 0) custDue += d; });
+  return { mk, sales, returns, netSales, cogs, grossProfit, jobsRev, jobsCost, jobsProfit, expenses, net, purchases, collections, supplierPaid, custDue, supDue: suppliersOutstanding(), unknownLines, unknownParts };
+}
+function thinMarginItems() {
+  const out = [];
+  db.items.forEach(i => {
+    if (!costKnown(i)) return;
+    const price = num(i.price), cost = num(i.cost);
+    if (price <= 0) return;
+    const margin = (price - cost) / price * 100;
+    if (margin < 12) out.push({ item: i, margin: margin, profit: price - cost });
+  });
+  return out.sort((a, b) => a.margin - b.margin);
+}
+function unknownCostItems() {
+  return db.items.filter(i => !costKnown(i) && (num(i.price) > 0 || stockOf(i.id) !== 0));
+}
+function lastMonths(n) {
+  const now = new Date();
+  const out = [];
+  for (let i = 0; i < n; i++) {
+    const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+    out.push(d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0'));
+  }
+  return out;
+}
+ROUTES.profit = function () {
+  const mk = ROUTES.profit.m || monthKey(todayISO());
+  const s = monthStats(mk);
+  const months = lastMonths(6).map(m => '<button class="' + (m === mk ? 'on' : '') + '" data-act="profit-month" data-m="' + m + '">' + monthLabel(m) + '</button>').join('');
+  const thin = thinMarginItems();
+  const unknown = unknownCostItems();
+  return head('الربح الحقيقي', 'شهر ' + monthLabel(mk)) +
+    '<div class="pill-list">' + months + '</div>' +
+    (s.unknownLines || s.unknownParts ? '<div class="note-box">في <b class="num">' + fmt(s.unknownLines + s.unknownParts) + '</b> سطر تكلفته مش معروفة (صنف ما اتشراش من فواتير المشتريات)، فالربح هنا أقل من الحقيقي. سجّل مشترياتك أو عدّل التكلفة من الأصناف.</div>' : '') +
+    '<div class="kpi-grid">' +
+    kpi('صافي المبيعات', money(s.netSales)) +
+    kpi('تكلفة المبيعات', money(s.cogs)) +
+    kpi('ربح المبيعات', money(s.grossProfit), s.grossProfit < 0 ? 'alert' : '') +
+    kpi('إيراد المهام', money(s.jobsRev)) +
+    kpi('ربح المهام', money(s.jobsProfit), s.jobsProfit < 0 ? 'alert' : '') +
+    kpi('المصاريف', money(s.expenses)) +
+    '</div>' +
+    '<div class="card tight" style="margin-top:10px">' +
+    row2('<b>صافي الربح</b>', '<b class="num" style="color:' + (s.net < 0 ? 'var(--danger)' : 'var(--ok)') + '">' + money(s.net) + '</b>') +
+    '<div class="tiny muted">= ربح المبيعات + ربح المهام − المصاريف. المشتريات مش مصروف، بتتحسب في تكلفة الصنف وقت البيع.</div>' +
+    '</div>' +
+    '<div class="btnrow"><button class="btn btn-primary" data-act="print-profit" data-m="' + mk + '">طباعة / حفظ PDF</button>' +
+    '<button class="btn" data-act="go" data-href="#/month">تقرير آخر الشهر</button></div>' +
+    '<div class="section">أصناف خسارة أو هامش ضعيف</div>' +
+    (thin.length ? '<div class="rows">' + thin.map(x => '<button class="row-item" data-act="go" data-href="#/item/' + x.item.id + '"><div class="grow"><div class="name">' + esc(x.item.name) + '</div>' +
+      '<div class="meta">بيع <span class="num">' + money(x.item.price) + '</span> • تكلفة <span class="num">' + money(x.item.cost) + '</span> • ربح <span class="num">' + money(x.profit) + '</span></div></div>' +
+      '<span class="chip ' + (x.margin < 0 ? 'chip-danger' : 'chip-warn') + '">' + fmt(x.margin) + '%</span></button>').join('') + '</div>'
+      : '<div class="small muted">مفيش أصناف بالهامش ده.</div>') +
+    '<div class="section">أصناف تكلفتها مش معروفة</div>' +
+    (unknown.length ? '<div class="rows">' + unknown.slice(0, 10).map(i => '<button class="row-item" data-act="go" data-href="#/item/' + i.id + '"><div class="grow"><div class="name">' + esc(i.name) + '</div>' +
+      '<div class="meta">سعر البيع <span class="num">' + money(i.price) + '</span> • مفيش مشتريات مسجلة</div></div><span class="chip chip-mute">تكلفة غير معروفة</span></button>').join('') + '</div>'
+      : '<div class="small muted">كل الأصناف ليها تكلفة مسجلة.</div>');
+};
+ROUTES.month = function () {
+  const mk = ROUTES.month.m || monthKey(todayISO());
+  const s = monthStats(mk);
+  const months = lastMonths(6).map(m => '<button class="' + (m === mk ? 'on' : '') + '" data-act="month-month" data-m="' + m + '">' + monthLabel(m) + '</button>').join('');
+  return head('تقرير آخر الشهر', monthLabel(mk)) +
+    '<div class="pill-list">' + months + '</div>' +
+    '<div class="card"><div class="dl">' +
+    '<dt>المبيعات</dt><dd class="num">' + money(s.sales) + '</dd>' +
+    '<dt>المرتجعات</dt><dd class="num">' + money(s.returns) + '</dd>' +
+    '<dt>صافي المبيعات</dt><dd class="num">' + money(s.netSales) + '</dd>' +
+    '<dt>تكلفة المبيعات</dt><dd class="num">' + money(s.cogs) + '</dd>' +
+    '<dt>ربح المبيعات</dt><dd class="num">' + money(s.grossProfit) + '</dd>' +
+    '<dt>إيراد المهام</dt><dd class="num">' + money(s.jobsRev) + '</dd>' +
+    '<dt>ربح المهام</dt><dd class="num">' + money(s.jobsProfit) + '</dd>' +
+    '<dt>المصاريف</dt><dd class="num">' + money(s.expenses) + '</dd>' +
+    '<dt><b>صافي الربح</b></dt><dd class="num"><b>' + money(s.net) + '</b></dd>' +
+    '<dt>المشتريات</dt><dd class="num">' + money(s.purchases) + '</dd>' +
+    '<dt>التحصيل من العملاء</dt><dd class="num">' + money(s.collections) + '</dd>' +
+    '<dt>المدفوع للموردين</dt><dd class="num">' + money(s.supplierPaid) + '</dd>' +
+    '<dt>مستحق على العملاء (الآن)</dt><dd class="num">' + money(s.custDue) + '</dd>' +
+    '<dt>مستحق للموردين (الآن)</dt><dd class="num">' + money(s.supDue) + '</dd>' +
+    '</div></div>' +
+    '<div class="btnrow"><button class="btn btn-primary" data-act="print-month" data-m="' + mk + '">طباعة / حفظ PDF</button>' +
+    '<button class="btn" data-act="share-month" data-m="' + mk + '">إرسال النص</button></div>' +
+    '<div class="info-box">حفظ PDF: من نافذة الطباعة اختار «حفظ كـ PDF» بدل الطابعة، وبعدها الملف يتحفظ على التليفون وتقدر تبعته على واتساب.</div>';
+};
+function monthShareText(mk) {
+  const s = monthStats(mk);
+  return 'تقرير شهر ' + monthLabel(mk) + '\n' + db.settings.biz + '\n' + db.settings.owner + ' — ' + db.settings.phone + '\n\n' +
+    'المبيعات: ' + money(s.sales) + '\nالمرتجعات: ' + money(s.returns) + '\nصافي المبيعات: ' + money(s.netSales) +
+    '\nتكلفة المبيعات: ' + money(s.cogs) + '\nربح المبيعات: ' + money(s.grossProfit) +
+    '\nإيراد المهام: ' + money(s.jobsRev) + '\nربح المهام: ' + money(s.jobsProfit) +
+    '\nالمصاريف: ' + money(s.expenses) + '\nصافي الربح: ' + money(s.net) +
+    '\nالمشتريات: ' + money(s.purchases) + '\nالتحصيل: ' + money(s.collections) +
+    '\nمستحق على العملاء: ' + money(s.custDue) + '\nمستحق للموردين: ' + money(s.supDue);
+}
+function profitDocHTML(mk) {
+  const s = monthStats(mk);
+  return '<div class="inv">' + docHead('الأرباح — ' + monthLabel(mk), '') +
+    '<table style="margin-top:10px"><tbody>' +
+    [['صافي المبيعات', s.netSales], ['تكلفة المبيعات', s.cogs], ['ربح المبيعات', s.grossProfit],
+    ['إيراد المهام', s.jobsRev], ['تكلفة قطع المهام', s.jobsCost], ['ربح المهام', s.jobsProfit],
+    ['المصاريف', s.expenses], ['صافي الربح', s.net]].map(r => '<tr><th style="width:60mm">' + r[0] + '</th><td class="num">' + money(r[1]) + '</td></tr>').join('') +
+    '</tbody></table>' +
+    ((s.unknownLines || s.unknownParts) ? '<div style="margin-top:8px;font-size:.85rem">ملاحظة: ' + fmt(s.unknownLines + s.unknownParts) + ' سطر تكلفته مش معروفة، فالأرقام دي أقل من الحقيقي.</div>' : '') +
+    '<div class="thanks">' + esc(db.settings.biz) + '</div></div>';
+}
+function monthDocHTML(mk) {
+  const s = monthStats(mk);
+  const rows = [['المبيعات', s.sales], ['المرتجعات', s.returns], ['صافي المبيعات', s.netSales], ['تكلفة المبيعات', s.cogs],
+  ['ربح المبيعات', s.grossProfit], ['إيراد المهام', s.jobsRev], ['ربح المهام', s.jobsProfit], ['المصاريف', s.expenses],
+  ['صافي الربح', s.net], ['المشتريات', s.purchases], ['التحصيل من العملاء', s.collections], ['المدفوع للموردين', s.supplierPaid],
+  ['مستحق على العملاء', s.custDue], ['مستحق للموردين', s.supDue]];
+  return '<div class="inv">' + docHead('تقرير شهر ' + monthLabel(mk), '') +
+    '<table style="margin-top:10px"><tbody>' + rows.map(r => '<tr><th style="width:60mm">' + r[0] + '</th><td class="num">' + money(r[1]) + '</td></tr>').join('') + '</tbody></table>' +
+    '<div class="thanks">' + esc(db.settings.biz) + ' — ' + esc(db.settings.owner) + '</div></div>';
+}
+function reportsDocHTML() {
+  const now = new Date();
+  const months = [];
+  for (let i = 11; i >= 0; i--) { const d = new Date(now.getFullYear(), now.getMonth() - i, 1); months.push(d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0')); }
+  const rows = months.map(mk => {
+    const s = monthStats(mk);
+    return '<tr><td>' + monthLabel(mk) + '</td><td class="n">' + fmt(s.sales) + '</td><td class="n">' + fmt(s.purchases) + '</td><td class="n">' + fmt(s.returns) + '</td><td class="n">' + fmt(s.collections) + '</td><td class="n">' + fmt(s.net) + '</td></tr>';
+  }).join('');
+  const byCat = CATS.map(c => {
+    const items = db.items.filter(i => i.cat === c);
+    const val = items.reduce((a, i) => a + stockOf(i.id) * num(i.cost), 0);
+    return '<tr><td>' + c + '</td><td class="n">' + fmt(items.length) + '</td><td class="n">' + fmt(val) + '</td></tr>';
+  }).join('');
+  return '<div class="inv">' + docHead('تقرير 12 شهر', '') +
+    '<table style="margin-top:8px"><thead><tr><th>الشهر</th><th class="n">مبيعات</th><th class="n">مشتريات</th><th class="n">مرتجع</th><th class="n">تحصيل</th><th class="n">ربح</th></tr></thead><tbody>' + rows + '</tbody></table>' +
+    '<h2 style="font-size:1rem;margin-top:12px">المخزون حسب التصنيف</h2>' +
+    '<table><thead><tr><th>التصنيف</th><th class="n">عدد</th><th class="n">قيمة بالتكلفة</th></tr></thead><tbody>' + byCat + '</tbody></table>' +
+    '<div class="thanks">' + esc(db.settings.biz) + '</div></div>';
+}
+function printDocHTML(html) { P.innerHTML = html; setTimeout(() => window.print(), 80); }
+/* ============ SYNC (optional, off by default) ============ */
+/* Nothing here runs unless db.settings.sync.enabled is true and a token exists.
+   Without it the app is exactly the local app it has always been. */
+const SYNC_COLLECTIONS = ['items', 'supplies', 'customers', 'sales', 'payments', 'returns', 'jobs', 'faults', 'expenses', 'appointments', 'warranties', 'purchases', 'intakes', 'quotes', 'contracts', 'devices'];
+const SYNC = {
+  token: null,
+  on: false,
+  busy: false,
+  lastPull: 0,
+  lastError: '',
+  net: null,
+  hashOf: {},
+  pending: [],
+
+  cfg() { return db.settings.sync || {}; },
+  ready() { const c = this.cfg(); return !!(c.enabled && c.projectId && c.uid); },
+  path(coll, id) { const c = this.cfg(); return 'projects/' + c.projectId + '/databases/(default)/documents/almagd/' + c.uid + '/' + coll + (id ? '/' + id : ''); },
+
+  /* stamp and diff: called from saveDB */
+  markChanges() {
+    const now = new Date().toISOString();
+    const changed = [];
+    const plain = (rec) => JSON.stringify(rec, (k, v) => (k === 'updatedAt' ? undefined : v));
+    SYNC_COLLECTIONS.forEach(coll => {
+      (db[coll] || []).forEach(rec => {
+        const h = plain(rec);
+        if (this.hashOf[coll + '/' + rec.id] !== h) {
+          this.hashOf[coll + '/' + rec.id] = h;
+          rec.updatedAt = now;
+          changed.push({ coll, id: rec.id });
+        }
+      });
+    });
+    return changed;
+  },
+
+  async connect() {
+    const c = this.cfg();
+    if (!this.ready()) return { ok: false, msg: 'مفيش إعدادات مزامنة' };
+    if (!c.apiKey) return { ok: false, msg: 'محتاج مفتاح المشروع (apiKey)' };
+    this.net = this.net || makeNet(c);
+    return { ok: true };
+  },
+
+  /* pull every record newer than the last pull, merge per record, never delete */
+  async pullAll() {
+    const c = this.cfg();
+    const out = { pulled: 0, conflicts: 0 };
+    for (const coll of SYNC_COLLECTIONS) {
+      let docs = [];
+      try { docs = await this.net.list(this.path(coll)); } catch (e) { this.lastError = String(e.message || e); continue; }
+      docs.forEach(d => {
+        const rec = d.data;
+        if (!rec || !rec.id) return;
+        const local = (db[coll] || []).find(x => x.id === rec.id);
+        if (!local) { db[coll] = db[coll] || []; db[coll].push(rec); out.pulled++; return; }
+        const lu = Date.parse(local.updatedAt || 0) || 0;
+        const ru = Date.parse(rec.updatedAt || 0) || 0;
+        const differs = JSON.stringify(rec) !== JSON.stringify(local);
+        if (differs && ru >= lu) { Object.assign(local, rec); out.pulled++; out.conflicts++; }
+      });
+    }
+    if (out.pulled) { persistOnly(); }
+    return out;
+  },
+
+  async pushDirty() {
+    const changed = this.markChanges();
+    let pushed = 0;
+    for (const ch of changed) {
+      const rec = (db[ch.coll] || []).find(x => x.id === ch.id);
+      if (!rec) continue;
+      try { await this.net.put(this.path(ch.coll, rec.id), rec); pushed++; }
+      catch (e) { this.lastError = String(e.message || e); }
+    }
+    return pushed;
+  },
+
+  async syncNow() {
+    if (!this.ready() || this.busy) return { skipped: true };
+    this.busy = true;
+    try {
+      await this.connect();
+      const pulled = await this.pullAll();
+      const pushed = await this.pushDirty();
+      this.lastPull = Date.now();
+      db.settings.sync.lastSync = new Date().toISOString();
+      persistOnly();
+      return { pushed, pulled };
+    } catch (e) {
+      this.lastError = String(e.message || e);
+      return { error: this.lastError };
+    } finally { this.busy = false; }
+  },
+
+  /* first sign-in: push everything already on the phone up to the account */
+  async pushEverything() {
+    await this.connect();
+    let n = 0;
+    for (const coll of SYNC_COLLECTIONS) {
+      for (const rec of (db[coll] || [])) {
+        try { await this.net.put(this.path(coll, rec.id), rec); n++; } catch (e) { this.lastError = String(e.message || e); }
+      }
+    }
+    db.settings.sync.lastSync = new Date().toISOString();
+    persistOnly();
+    return n;
+  },
+
+  /* server-side numbering: allocate a number that no other device can take */
+  async allocNumber(kind) {
+    const c = this.cfg();
+    if (!this.ready()) return null;
+    const docPath = 'projects/' + c.projectId + '/databases/(default)/documents/almagd/' + c.uid + '/meta/' + kind;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      let cur = 0, etag = null;
+      try {
+        const d = await this.net.get(docPath);
+        if (d && d.value) { cur = num(d.value); etag = d.etag; }
+      } catch (e) { /* first time */ }
+      const next = cur + 1;
+      try {
+        await this.net.putIfUnchanged(docPath, { v: next }, etag);
+        return next;
+      } catch (e) { /* someone else took it, retry */ }
+    }
+    return null;
+  }
+};
+
+/* transport: Firestore REST. Swappable so the engine can be tested without a project. */
+function makeNet(cfg) {
+  const base = 'https://firestore.googleapis.com/v1/';
+  const hdr = () => ({ 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + (SYNC.token || '') });
+  const enc = (obj) => ({ fields: { json: { stringValue: JSON.stringify(obj) } } });
+  const dec = (doc) => {
+    try { return { id: doc.name.split('/').pop(), data: JSON.parse(doc.fields.json.stringValue) }; }
+    catch (e) { return null; }
+  };
+  return {
+    async list(path) {
+      const r = await fetch(base + path + '?pageSize=300&key=' + cfg.apiKey, { headers: hdr() });
+      if (!r.ok) throw new Error('list ' + r.status);
+      const j = await r.json();
+      return (j.documents || []).map(dec).filter(Boolean);
+    },
+    async get(path) {
+      const r = await fetch(base + path + '?key=' + cfg.apiKey, { headers: hdr() });
+      if (r.status === 404) return null;
+      if (!r.ok) throw new Error('get ' + r.status);
+      const j = await r.json();
+      const d = dec(j);
+      const v = d && d.data ? num(d.data.v) : 0;
+      return { value: v, etag: j.updateTime };
+    },
+    async put(path, rec) {
+      const r = await fetch(base + path + '?key=' + cfg.apiKey, { method: 'PATCH', headers: hdr(), body: JSON.stringify(enc(rec)) });
+      if (!r.ok) throw new Error('put ' + r.status);
+      return true;
+    },
+    async putIfUnchanged(path, obj, etag) {
+      const q = '?key=' + cfg.apiKey + '&currentDocument.exists=false';
+      const r = await fetch(base + path + (etag ? '?key=' + cfg.apiKey + '&currentDocument.updateTime=' + encodeURIComponent(etag) : q), { method: 'PATCH', headers: hdr(), body: JSON.stringify(enc(obj)) });
+      if (!r.ok) throw new Error('conflict ' + r.status);
+      return true;
+    }
+  };
+}
+
+/* persistence without re-diffing (used by sync itself so it does not loop) */
+function persistOnly() {
+  try { localStorage.setItem(DBKEY, JSON.stringify(db)); } catch (e) { }
+}
+/* ============ ACCOUNT (Google sign-in) + SYNC SETTINGS ============ */
+/* Optional. The app is fully local until he signs in and chooses.
+   The Firebase SDK is loaded only when this screen is opened, so the app
+   keeps opening with no internet and no extra download on every launch. */
+const FIREBASE_CONFIG = {
+  apiKey: "AIzaSyD69TYV05vjn7r_69dGwlsGReq_bjBBmWI",
+  authDomain: "almagd-2002b.firebaseapp.com",
+  projectId: "almagd-2002b",
+  storageBucket: "almagd-2002b.firebasestorage.app",
+  messagingSenderId: "133687717361",
+  appId: "1:133687717361:web:06dfada1c0593a50c1e850"
+};
+const FB_VERSION = '10.12.5';
+const PRESYNCKEY = 'almagd.presync.v1';
+
+function syncCfg() {
+  if (!db.settings.sync || typeof db.settings.sync !== 'object') {
+    db.settings.sync = { enabled: false, decided: false, uid: '', email: '', projectId: '', apiKey: '', authDomain: '', lastSync: '' };
+  }
+  const c = db.settings.sync;
+  ['enabled', 'decided'].forEach(k => { if (typeof c[k] !== 'boolean') c[k] = false; });
+  ['uid', 'email', 'projectId', 'apiKey', 'authDomain', 'lastSync'].forEach(k => { if (typeof c[k] !== 'string') c[k] = ''; });
+  return c;
+}
+
+const AUTH = {
+  sdk: null, user: null, loading: false, lastErr: '', tried: false,
+
+  async load() {
+    if (this.sdk) return this.sdk;
+    this.loading = true;
+    try {
+      const appMod = await import('https://www.gstatic.com/firebasejs/' + FB_VERSION + '/firebase-app.js');
+      const authMod = await import('https://www.gstatic.com/firebasejs/' + FB_VERSION + '/firebase-auth.js');
+      let app;
+      try { app = appMod.getApps().length ? appMod.getApps()[0] : appMod.initializeApp(FIREBASE_CONFIG); }
+      catch (e) { app = appMod.initializeApp(FIREBASE_CONFIG); }
+      const auth = authMod.getAuth(app);
+      try { await authMod.setPersistence(auth, authMod.browserLocalPersistence); } catch (e) { }
+      this.sdk = { auth: auth, m: authMod };
+      return this.sdk;
+    } finally { this.loading = false; }
+  },
+
+  /* runs at boot: restores a previous sign-in if there is one. Silent when offline. */
+  async init() {
+    if (this.tried) return;
+    this.tried = true;
+    try {
+      const s = await this.load();
+      s.m.onAuthStateChanged(s.auth, async (u) => {
+        this.user = u || null;
+        const c = syncCfg();
+        if (u) {
+          try { SYNC.token = await u.getIdToken(); } catch (e) { SYNC.token = null; }
+          c.uid = u.uid;
+          c.email = u.email || '';
+          c.projectId = FIREBASE_CONFIG.projectId;
+          c.apiKey = FIREBASE_CONFIG.apiKey;
+          c.authDomain = FIREBASE_CONFIG.authDomain;
+          persistOnly();
+          if (parseHash().seg === 'account') render();
+        } else {
+          SYNC.token = null;
+          if (c.enabled) { c.enabled = false; persistOnly(); }
+          if (parseHash().seg === 'account') render();
+        }
+      });
+      const res = await s.m.getRedirectResult(s.auth).catch(() => null);
+      if (res && res.user) toast('اتسجل الدخول');
+    } catch (e) {
+      this.lastErr = String(e.message || e);
+    }
+  },
+
+  async signIn() {
+    const s = await this.load();
+    const p = new s.m.GoogleAuthProvider();
+    p.setCustomParameters({ prompt: 'select_account' });
+    try {
+      const res = await s.m.signInWithPopup(s.auth, p);
+      if (res && res.user) {
+        SYNC.token = await res.user.getIdToken();
+        return { ok: true };
+      }
+      return { ok: false, msg: 'مفيش حساب' };
+    } catch (e) {
+      const code = String(e.code || '');
+      if (/popup-blocked|popup-closed-by-user|cancelled-popup-request|operation-not-supported/.test(code)) {
+        await s.m.signInWithRedirect(s.auth, p);
+        return { ok: false, redirect: true };
+      }
+      return { ok: false, msg: arabicAuthError(code) };
+    }
+  },
+
+  async signOut() {
+    try { const s = await this.load(); await s.m.signOut(s.auth); } catch (e) { }
+    this.user = null;
+    SYNC.token = null;
+    const c = syncCfg();
+    c.enabled = false; c.decided = false; c.uid = ''; c.email = '';
+    persistOnly();
+  }
+};
+
+function arabicAuthError(code) {
+  if (/unauthorized-domain/.test(code)) return 'النطاق ده مش مسموح في إعدادات جوجل.';
+  if (/network/.test(code)) return 'النت واقف. جرب تاني والنت شغال.';
+  if (/internal-error/.test(code)) return 'جوجل رفضت الطلب. جرب تاني.';
+  if (/popup/.test(code)) return 'المتصفح قفل نافذة جوجل. جرب تاني.';
+  return 'مش عارف أسجل الدخول دلوقتي. جرب تاني.';
+}
+
+/* ---- helpers ---- */
+function localCount() {
+  let n = 0;
+  SYNC_COLLECTIONS.forEach(k => { n += (db[k] || []).length; });
+  return n;
+}
+function preSyncSnapshot() {
+  try {
+    localStorage.setItem(PRESYNCKEY, JSON.stringify({ at: new Date().toISOString(), db: db }));
+    return true;
+  } catch (e) { return false; }
+}
+async function remoteHasData() {
+  const c = syncCfg();
+  if (!c.uid) return false;
+  const net = SYNC.net || (SYNC.net = makeNet({ apiKey: FIREBASE_CONFIG.apiKey }));
+  for (const coll of SYNC_COLLECTIONS) {
+    const p = 'projects/' + FIREBASE_CONFIG.projectId + '/databases/(default)/documents/almagd/' + c.uid + '/' + coll;
+    try {
+      const r = await fetch('https://firestore.googleapis.com/v1/' + p + '?pageSize=1&key=' + FIREBASE_CONFIG.apiKey, { headers: { 'Authorization': 'Bearer ' + (SYNC.token || '') } });
+      if (r.status === 403) return null;
+      if (!r.ok) continue;
+      const j = await r.json();
+      if ((j.documents || []).length) return true;
+    } catch (e) { return null; }
+  }
+  return false;
+}
+
+/* ---- auto sync: after a save, debounced; and when the net comes back ---- */
+let syncTimer = null;
+function scheduleSync() {
+  const c = syncCfg();
+  if (!c.enabled || !AUTH.user) return;
+  if (syncTimer) clearTimeout(syncTimer);
+  syncTimer = setTimeout(async () => {
+    syncTimer = null;
+    if (!navigator.onLine) return;
+    await SYNC.syncNow();
+    if (parseHash().seg === 'account') render();
+  }, 12000);
+}
+window.addEventListener('online', () => { const c = syncCfg(); if (c.enabled && AUTH.user) scheduleSync(); });
+
+/* every save schedules a sync; nothing else changes */
+const saveDBLocal = saveDB;
+saveDB = function () {
+  const r = saveDBLocal();
+  if (r) scheduleSync();
+  return r;
+};
+
+/* ---- screen ---- */
+ROUTES.account = function () {
+  const c = syncCfg();
+  const signed = !!AUTH.user;
+  let body = '';
+  if (!signed) {
+    body = '<div class="card"><h3>مفيش حساب متوصل</h3>' +
+      '<div class="small muted">لو سجلت الدخول بحساب جوجل: بياناتك تتزامن مع حسابك، وتشوفها من الكمبيوتر، ولو التليفون ضاع أو اتغير تقدر ترجعها.</div>' +
+      '<div class="info-box" style="margin-top:10px">من غير حساب: كل حاجة بتشتغل عادي زي دلوقتي. البيانات على التليفون بس، والنسخة الاحتياطية هي أمانك.</div>' +
+      '<div class="btnrow"><button class="btn btn-primary btn-block" data-act="auth-in">تسجيل الدخول بحساب جوجل</button></div>' +
+      '<div class="tiny muted" style="margin-top:8px">التسجيل محتاج نت. بعد كده البرنامج بيفتح ويشتغل من غير نت زي العادي.</div>' +
+      (AUTH.lastErr ? '<div class="danger-box" style="margin-top:8px">' + esc(AUTH.lastErr) + '</div>' : '') +
+      '</div>';
+  } else if (!c.decided) {
+    body = '<div class="card"><h3>الحساب متوصل</h3>' +
+      '<div class="info-box">' + esc(c.email || '') + '</div>' +
+      '<div class="small" style="margin-top:10px">على التليفون: <b class="num">' + localCount() + '</b> سجل. الحساب: <b id="remote-count">بنجيب…</b></div>' +
+      '<div class="tiny muted" style="margin-top:8px">قبل أي اختيار، البرنامج بياخد نسخة من بيانات التليفون زي ما هي.</div>' +
+      '<div class="btnrow"><button class="btn btn-primary btn-block" data-act="sync-push-all">ارفع بيانات التليفون للحساب</button></div>' +
+      '<div class="btnrow"><button class="btn btn-block" data-act="sync-pull">نزّل بيانات الحساب على التليفون</button></div>' +
+      '<div class="btnrow"><button class="btn btn-block" data-act="sync-off">سيبها من غير مزامنة</button></div>' +
+      '<div class="tiny muted" style="margin-top:8px">الرفع أو التنزيل مش بيمسح حاجة. لو الاتنين فيهم بيانات، بيتجمعوا وكل سجل بيفضل زي ما هو.</div>' +
+      '</div>';
+  } else if (c.enabled) {
+    body = '<div class="card"><h3>المزامنة شغالة</h3>' +
+      '<div class="small">الحساب: <b>' + esc(c.email || '') + '</b></div>' +
+      '<div class="small muted" style="margin-top:6px">آخر مزامنة: <span class="num">' + (c.lastSync ? fmtDate(String(c.lastSync).slice(0, 10)) + ' — ' + new Date(c.lastSync).toTimeString().slice(0, 5) : 'لسه') + '</span></div>' +
+      (SYNC.lastError ? '<div class="danger-box" style="margin-top:8px">آخر محاولة: ' + esc(SYNC.lastError) + '</div>' : '') +
+      '<div class="btnrow"><button class="btn btn-primary btn-block" data-act="sync-now">زامن دلوقتي</button></div>' +
+      '<div class="btnrow"><button class="btn btn-block" data-act="sync-off">اقفل المزامنة</button></div>' +
+      '<div class="tiny muted" style="margin-top:8px">المزامنة بتشتغل لوحدها بعد أي حفظ، ولما النت يرجع. لو النت واقف البرنامج بيكمل شغل عادي وبيرفع لما يرجع.</div>' +
+      '</div>' +
+      '<div class="card"><h3>الحساب</h3><div class="btnrow"><button class="btn btn-block" data-act="auth-out">تسجيل الخروج</button></div></div>';
+  } else {
+    body = '<div class="card"><h3>الحساب متوصل — المزامنة مقفولة</h3>' +
+      '<div class="small">الحساب: <b>' + esc(c.email || '') + '</b></div>' +
+      '<div class="info-box" style="margin-top:8px">البرنامج شغال على التليفون بس زي الأول.</div>' +
+      '<div class="btnrow"><button class="btn btn-primary btn-block" data-act="sync-enable">شغل المزامنة</button></div>' +
+      '<div class="btnrow"><button class="btn btn-block" data-act="auth-out">تسجيل الخروج</button></div></div>';
+  }
+  const r = head('الحساب والمزامنة', 'اختياري — البرنامج شغال من غيره') + body +
+    '<div class="card tight"><div class="tiny muted">الأرقام (فواتير، مهام، عروض) بتتاخد من التليفون اللي بيسجل. متسجلش نفس الفاتورة من جهازين في نفس الوقت.</div></div>';
+  if (signed && !c.decided) setTimeout(async () => {
+    const el = document.getElementById('remote-count');
+    if (!el) return;
+    const has = await remoteHasData();
+    if (!document.getElementById('remote-count')) return;
+    el.textContent = has === null ? 'مش قادر أوصل بالحساب دلوقتي' : (has ? 'فيه بيانات' : 'فاضي');
+  }, 60);
+  return r;
+};
+
+/* ---- actions ---- */
+document.addEventListener('click', async function (e) {
+  const t = e.target.closest('[data-act]');
+  if (!t) return;
+  const a = t.dataset.act;
+  if (a === 'auth-in') {
+    t.disabled = true;
+    const r = await AUTH.signIn().catch(err => ({ ok: false, msg: arabicAuthError(String(err && err.code || '')) }));
+    t.disabled = false;
+    if (r && r.redirect) { toast('هنكمل التسجيل في صفحة جوجل'); return; }
+    if (r && r.ok) { toast('اتصل الحساب'); render(); }
+    else toast((r && r.msg) || 'مش عارف أسجل الدخول دلوقتي', true);
+    return;
+  }
+  if (a === 'auth-out') {
+    if (!confirm('تسجيل الخروج؟ بيانات التليفون بتفضل زي ما هي.')) return;
+    await AUTH.signOut();
+    toast('اتسجل الخروج');
+    render();
+    return;
+  }
+  if (a === 'sync-push-all') {
+    if (!preSyncSnapshot()) return toast('مش قادر آخد نسخة من البيانات. جرب تاني', true);
+    t.disabled = true;
+    const c = syncCfg();
+    c.uid = AUTH.user.uid; c.projectId = FIREBASE_CONFIG.projectId; c.apiKey = FIREBASE_CONFIG.apiKey; c.authDomain = FIREBASE_CONFIG.authDomain;
+    c.enabled = true;
+    persistOnly();
+    SYNC.lastError = '';
+    const n = await SYNC.pushEverything();
+    const failed = !!SYNC.lastError;
+    if (failed) { c.enabled = false; c.decided = false; persistOnly(); }
+    else { c.decided = true; c.lastSync = new Date().toISOString(); persistOnly(); }
+    t.disabled = false;
+    toast(failed ? 'الرفع ما تمش. البيانات على التليفون زي ما هي' : 'اترفع ' + n + ' سجل على الحساب', failed);
+    render();
+    return;
+  }
+  if (a === 'sync-pull' || a === 'sync-enable') {
+    if (!preSyncSnapshot()) return toast('مش قادر آخد نسخة من البيانات. جرب تاني', true);
+    t.disabled = true;
+    const c = syncCfg();
+    c.uid = AUTH.user.uid; c.projectId = FIREBASE_CONFIG.projectId; c.apiKey = FIREBASE_CONFIG.apiKey; c.authDomain = FIREBASE_CONFIG.authDomain;
+    c.enabled = true; c.decided = true;
+    persistOnly();
+    SYNC.lastError = '';
+    const out = await SYNC.syncNow();
+    const failed = !!(out && out.error);
+    if (failed) { c.enabled = false; c.decided = false; persistOnly(); }
+    t.disabled = false;
+    toast(failed ? 'المزامنة ما تمتش. البيانات على التليفون زي ما هي' : 'اتزامنت البيانات', failed);
+    render();
+    return;
+  }
+  if (a === 'sync-now') {
+    t.disabled = true;
+    const out = await SYNC.syncNow();
+    t.disabled = false;
+    toast(out && out.error ? 'حصلت مشكلة: ' + out.error : 'تمام، اتزامنت');
+    render();
+    return;
+  }
+  if (a === 'sync-off') {
+    const c = syncCfg();
+    c.enabled = false; c.decided = true;
+    persistOnly();
+    toast('المزامنة اتقفلت. البيانات على التليفون زي ما هي');
+    render();
+    return;
+  }
+}, true);
 /* ============ PRINT DOCUMENTS ============ */
 function docHead(title, sub) {
   const s = db.settings;
@@ -1416,6 +2944,99 @@ function printJob(no) {
   setTimeout(() => window.print(), 60);
 }
 
+
+function intakeDocHTML(x, photos) {
+  const cust = custById(x.customerId);
+  return '<div class="inv">' +
+    docHead('إيصال استلام جهاز', '') +
+    '<div class="meta"><div><b>إيصال رقم:</b> <span class="num">' + esc(x.no) + '</span></div>' +
+    '<div><b>التاريخ:</b> <span class="num">' + fmtDate(x.date) + '</span></div></div>' +
+    '<div class="meta"><div><b>العميل:</b> ' + esc(custName(x.customerId)) + '</div>' +
+    (cust && cust.phone ? '<div><b>التليفون:</b> <span class="num">' + esc(cust.phone) + '</span></div>' : '') + '</div>' +
+    '<table><tbody>' +
+    '<tr><th style="width:40mm">الجهاز</th><td>' + esc(x.device || '—') + '</td></tr>' +
+    '<tr><th>السيريال</th><td class="num">' + esc(x.serial || '—') + '</td></tr>' +
+    '<tr><th>الملحقات المستلمة</th><td>' + esc(x.accessories || '—') + '</td></tr>' +
+    '<tr><th>حالة الجهاز عند الاستلام</th><td>' + esc(x.condition || '—') + '</td></tr>' +
+    (x.note ? '<tr><th>ملاحظات</th><td>' + esc(x.note) + '</td></tr>' : '') +
+    '</tbody></table>' +
+    ((photos && photos.length) ? '<div style="margin-top:8px;display:flex;flex-wrap:wrap;gap:6px">' + photos.map(src => '<img src="' + src + '" style="width:52mm;border-radius:4px">').join('') + '</div>' : '') +
+    '<div style="margin-top:12px;font-size:.85rem">أقر أنا الموقع أدناه باستلام الجهاز المذكور أعلاه بحالته وملحقاته، وأن الجهاز يبقى في عهدة المجد جروب للحلول المكتبية لحين إتمام العمل وإخطاري.</div>' +
+    '<div class="foot" style="margin-top:22px"><div>توقيع العميل: ................................</div><div>توقيع المستلم: ................................</div></div>' +
+    '<div class="thanks">شكراً لتعاملكم مع المجد جروب</div>' +
+    '</div>';
+}
+function printIntake(id) {
+  const x = intakeById(id);
+  if (!x) return toast('الإيصال مش موجود', true);
+  Promise.all((x.photos || []).map(k => PHOTO_DB.get(k).catch(() => null))).then(list => {
+    P.innerHTML = intakeDocHTML(x, list.filter(Boolean));
+    setTimeout(() => window.print(), 80);
+  }).catch(() => { P.innerHTML = intakeDocHTML(x, []); setTimeout(() => window.print(), 80); });
+}
+function quoteDocHTML(q) {
+  const total = quoteTotal(q);
+  const lines = q.lines.map((l, i) => {
+    const it = itemById(l.itemId) || { name: '—' };
+    return '<tr><td class="n">' + (i + 1) + '</td><td>' + esc(it.name) + '</td><td class="n">' + fmt(l.qty) + '</td><td class="n">' + fmt(l.price) + '</td><td class="n">' + fmt(l.disc) + '</td><td class="n">' + fmt(lineTotal(l)) + '</td></tr>';
+  }).join('');
+  return '<div class="inv">' +
+    docHead('عرض سعر', '') +
+    '<div class="meta"><div><b>عرض رقم:</b> <span class="num">' + esc(q.no) + '</span></div>' +
+    '<div><b>التاريخ:</b> <span class="num">' + fmtDate(q.date) + '</span></div></div>' +
+    '<div class="meta"><div><b>العميل:</b> ' + esc(custName(q.customerId)) + '</div>' +
+    (q.site ? '<div><b>الموقع:</b> ' + esc(q.site) + '</div>' : '') + '</div>' +
+    '<table><thead><tr><th style="width:8mm">#</th><th>الصنف</th><th class="n" style="width:16mm">الكمية</th><th class="n" style="width:22mm">السعر</th><th class="n" style="width:18mm">الخصم</th><th class="n" style="width:24mm">الإجمالي</th></tr></thead><tbody>' + lines + '</tbody></table>' +
+    '<div class="sums"><div class="tot"><span>الإجمالي</span><span class="num">' + money(total) + '</span></div></div>' +
+    '<div style="margin-top:10px;font-size:.85rem">الأسعار سارية لمدة <span class="num">' + fmt(q.validDays) + '</span> يوم من تاريخ العرض.</div>' +
+    (q.note ? '<div style="margin-top:6px;font-size:.85rem">ملاحظات: ' + esc(q.note) + '</div>' : '') +
+    '<div class="foot" style="margin-top:18px"><div>توقيع العميل بالموافقة: ....................</div><div><span class="num">' + fmtDate(q.date) + '</span></div></div>' +
+    '<div class="thanks">شكراً لتعاملكم مع المجد جروب</div>' +
+    '</div>';
+}
+function printQuote(id) {
+  const q = quoteById(id);
+  if (!q) return toast('العرض مش موجود', true);
+  P.innerHTML = quoteDocHTML(q);
+  setTimeout(() => window.print(), 80);
+}
+
+
+function icsStamp(dateStr, timeStr, addMinutes) {
+  const p = String(dateStr || todayISO()).split('-');
+  let hh = 9, mm = 0;
+  if (timeStr && /^\d{1,2}:\d{2}/.test(timeStr)) { const t = timeStr.split(':'); hh = parseInt(t[0], 10); mm = parseInt(t[1], 10); }
+  const d = new Date(parseInt(p[0], 10), parseInt(p[1], 10) - 1, parseInt(p[2], 10), hh, mm + (addMinutes || 0));
+  const pad = n => String(n).padStart(2, '0');
+  return d.getFullYear() + pad(d.getMonth() + 1) + pad(d.getDate()) + 'T' + pad(d.getHours()) + pad(d.getMinutes()) + '00';
+}
+function downloadIcs(a) {
+  const cust = custById(a.customerId);
+  const lines = [
+    'BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//AlMagd//App//AR', 'CALSCALE:GREGORIAN', 'METHOD:PUBLISH',
+    'BEGIN:VEVENT',
+    'UID:' + a.id + '@almagd',
+    'DTSTAMP:' + icsStamp(todayISO(), '00:00', 0) + 'Z',
+    'DTSTART:' + icsStamp(a.date, a.time, 0),
+    'DTEND:' + icsStamp(a.date, a.time, 60),
+    'SUMMARY:' + (a.what || a.type || 'موعد'),
+    'DESCRIPTION:' + (custName(a.customerId) + (cust && cust.phone ? ' - ' + cust.phone : '') + (a.note ? ' - ' + a.note : '')),
+    'LOCATION:' + (a.place || ''),
+    'BEGIN:VALARM', 'TRIGGER:-PT60M', 'ACTION:DISPLAY', 'DESCRIPTION:' + (a.what || 'موعد'), 'END:VALARM',
+    'END:VEVENT', 'END:VCALENDAR'
+  ];
+  const text = lines.join('\r\n');
+  const blob = new Blob([text], { type: 'text/calendar;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const el = document.createElement('a');
+  el.href = url;
+  el.download = 'almagd-' + (a.date || '') + '.ics';
+  document.body.appendChild(el);
+  el.click();
+  setTimeout(() => { URL.revokeObjectURL(url); el.remove(); }, 1500);
+  toast('نزل ملف الموعد. افتحه يتحفظ في تقويم التليفون');
+}
+
 /* ============ EVENTS ============ */
 let payPrefill = '';
 let saving = false;
@@ -1432,6 +3053,8 @@ document.addEventListener('click', function (e) {
     if (!it) return;
     if (draft.kind === 'sale') draft.lines.push({ itemId: it.id, qty: '1', price: String(num(it.price)), disc: '' });
     else if (draft.kind === 'job') draft.parts.push({ itemId: it.id, qty: '1', price: String(num(it.price)) });
+    else if (draft.kind === 'purchase') draft.lines.push({ itemId: it.id, qty: '1', cost: String(num(it.cost)) });
+    else if (draft.kind === 'quote') draft.lines.push({ itemId: it.id, qty: '1', price: String(num(it.price)), disc: '' });
     draft.pickerOpen = false; draft.pickerQ = '';
     refreshDraftView();
     return;
@@ -1468,6 +3091,123 @@ document.addEventListener('click', function (e) {
   if (a === 'stock-cat') { ROUTES.stock.cat = t.dataset.cat; render(); return; }
   if (a === 'stock-only') { ROUTES.stock.only = ROUTES.stock.only === 'low' ? '' : 'low'; render(); return; }
   if (a === 'job-st') { ROUTES.jobs.st = t.dataset.st; render(); return; }
+  if (a === 'profit-month') { ROUTES.profit.m = t.dataset.m; render(); return; }
+  if (a === 'month-month') { ROUTES.month.m = t.dataset.m; render(); return; }
+  if (a === 'print-profit') { printDocHTML(profitDocHTML(t.dataset.m)); return; }
+  if (a === 'print-month') { printDocHTML(monthDocHTML(t.dataset.m)); return; }
+  if (a === 'print-reports') { printDocHTML(reportsDocHTML()); return; }
+  if (a === 'share-month') { shareText('تقرير ' + monthLabel(t.dataset.m), monthShareText(t.dataset.m), ''); return; }
+  if (a === 'job-need-chip') {
+    if (!draft) return;
+    const cur = String(draft.nextNeed || '').trim();
+    const parts = cur ? cur.split(/[،,]/).map(x => x.trim()).filter(Boolean) : [];
+    if (!parts.includes(t.dataset.t)) parts.push(t.dataset.t);
+    draft.nextNeed = parts.join('، ');
+    refreshDraftView();
+    return;
+  }
+  if (a === 'followup' || a === 'followup-date') {
+    const kind = t.dataset.kind, id = t.dataset.id;
+    let custId = '', what = '', place = '', jobNo = '', serial = '', warrantyId = '', need = '', base = todayISO();
+    if (kind === 'job') {
+      const j = jobByNo(id); if (!j) return;
+      custId = j.customerId; jobNo = j.no; serial = j.serial || ''; place = j.site || '';
+      what = 'متابعة ' + j.no + (j.model ? ' — ' + j.model : '');
+      need = j.nextNeed || '';
+    } else {
+      const w = warrantyById(id); if (!w) return;
+      custId = w.customerId; warrantyId = w.id; serial = w.serial || '';
+      what = 'متابعة ضمان — ' + (w.device || '');
+    }
+    let date;
+    if (a === 'followup') date = addMonthsISO(base, parseInt(t.dataset.m, 10));
+    else { const inp = document.getElementById('fu-' + id); date = (inp && inp.value) || ''; if (!date) return toast('اختار التاريخ', true); }
+    const ap = createFollowUp({ customerId: custId, date, what, place, jobNo, serial, warrantyId, need });
+    toast('اتحجز موعد ' + fmtDate(date));
+    go('#/appt/' + ap.id);
+    return;
+  }
+  if (a === 'contract-save') { if (saving) return; saving = true; try { saveContract(); } finally { saving = false; } return; }
+  if (a === 'contract-schedule') { const c = contractById(t.dataset.id); if (!c) return; scheduleContractVisit(c); saveDB(); toast('اتحجزت الزيارة في المواعيد'); render(); return; }
+  if (a === 'contract-toggle') { const c = contractById(t.dataset.id); if (!c) return; c.active = !c.active; saveDB(); render(); return; }
+  if (a === 'device-save') { if (saving) return; saving = true; try { saveDevice(); } finally { saving = false; } return; }
+  if (a === 'share-sale') { const s2 = saleByNo(t.dataset.no); if (!s2) return; const c2 = custById(s2.customerId); shareText('فاتورة ' + s2.no, saleShareText(s2), c2 && c2.phone); return; }
+  if (a === 'share-quote') { const q2 = quoteById(t.dataset.id); if (!q2) return; const c2 = custById(q2.customerId); shareText('عرض سعر ' + q2.no, quoteShareText(q2), c2 && c2.phone); return; }
+  if (a === 'appt-ics') { const ap2 = apptById(t.dataset.id); if (!ap2) return; downloadIcs(ap2); return; }
+  if (a === 'intake-save') { if (saving) return; saving = true; try { saveIntake(); } finally { saving = false; } return; }
+  if (a === 'intake-photo-del') { draft.photos.splice(parseInt(t.dataset.i, 10), 1); refreshDraftView(); return; }
+  if (a === 'print-intake') { printIntake(t.dataset.id); return; }
+  if (a === 'intake-to-job') {
+    const x = intakeById(t.dataset.id);
+    if (!x) return;
+    const no = bumpJob();
+    db.jobs.push({ id: uid(), no, date: todayISO(), type: 'صيانة طابعة', customerId: x.customerId, site: '', model: x.device || '', serial: x.serial || '', desc: (x.condition ? x.condition + ' — ' : '') + 'من إيصال استلام ' + x.no, status: 'مفتوحة', labor: 0, note: x.accessories ? 'ملحقات: ' + x.accessories : '', parts: [], blackMeter: '', colorMeter: '', void: false, createdAt: new Date().toISOString() });
+    x.jobNo = no; saveDB(); toast('اتعملت مهمة ' + no); go('#/job/' + no); return;
+  }
+  if (a === 'quote-add-line') { if (!draft) return; draft.pickerOpen = true; draft.pickerQ = ''; refreshDraftView(); scrollPicker(); return; }
+  if (a === 'quote-del-line') { if (!draft) return; draft.lines.splice(parseInt(t.dataset.i, 10), 1); refreshDraftView(); return; }
+  if (a === 'quote-save') { if (saving) return; saving = true; try { saveQuote(); } finally { saving = false; } return; }
+  if (a === 'quote-filter') { ROUTES.quotes.f = t.dataset.f; render(); return; }
+  if (a === 'print-quote') { printQuote(t.dataset.id); return; }
+  if (a === 'quote-sent') { const q = quoteById(t.dataset.id); if (!q) return; q.sentDate = todayISO(); saveDB(); toast('اتسجل إنه اتبعت النهارده'); render(); return; }
+  if (a === 'quote-reject') { const q = quoteById(t.dataset.id); if (!q) return; if (!confirm('تسجيل إن العميل رفض العرض؟')) return; q.status = 'مرفوض'; saveDB(); render(); return; }
+  if (a === 'quote-to-sale') {
+    const q = quoteById(t.dataset.id);
+    if (!q) return;
+    if (!confirm('تحويل العرض ' + q.no + ' لفاتورة بيع؟')) return;
+    const no = quoteToSale(q); toast('اتعملت الفاتورة ' + no); go('#/invoice/' + no); return;
+  }
+  if (a === 'quote-to-job') {
+    const q = quoteById(t.dataset.id);
+    if (!q) return;
+    if (!confirm('تحويل العرض ' + q.no + ' لمهمة؟')) return;
+    const no = quoteToJob(q); toast('اتعملت المهمة ' + no); go('#/job/' + no); return;
+  }
+  if (a === 'purch-filter') { ROUTES.purchases.f = t.dataset.f; render(); return; }
+  if (a === 'purch-sup') { ROUTES.purchases.sup = t.dataset.sup; render(); return; }
+  if (a === 'purch-add-line') { if (!draft) return; draft.pickerOpen = true; draft.pickerQ = ''; refreshDraftView(); scrollPicker(); return; }
+  if (a === 'purch-del-line') { if (!draft) return; draft.lines.splice(parseInt(t.dataset.i, 10), 1); refreshDraftView(); return; }
+  if (a === 'purch-new-item') { draft.newItemOpen = true; refreshDraftView(); return; }
+  if (a === 'purch-new-item-cancel') { draft.newItemOpen = false; refreshDraftView(); return; }
+  if (a === 'purch-new-item-save') {
+    const ni = draft.ni || {};
+    if (!String(ni.name || '').trim()) return toast('اكتب اسم الصنف', true);
+    const it = { id: uid(), code: String(ni.code || '').trim(), name: String(ni.name).trim(), cat: 'قطع غيار', unit: ni.unit || 'قطعة', price: num(ni.price), cost: 0, min: 0, opening: 0, model: '', note: '' };
+    db.items.push(it);
+    draft.lines.push({ itemId: it.id, qty: '1', cost: '' });
+    draft.newItemOpen = false; draft.ni = { code: '', name: '', price: '', unit: 'قطعة' };
+    refreshDraftView();
+    toast('اتضاف الصنف، اكتب سعر الشراء');
+    return;
+  }
+  if (a === 'purch-save') { if (saving) return; saving = true; try { savePurchase(); } finally { saving = false; } return; }
+  if (a === 'purch-void') {
+    const p = purchaseById(t.dataset.id);
+    if (!p) return;
+    if (!confirm('إلغاء فاتورة المشتريات ' + p.no + '؟\nالبضاعة هتترجع من المخزن، والفاتورة تفضل في السجل بعلامة «ملغية». التكلفة اللي اتحدثت في الصنف مش هترجع لوحدها.')) return;
+    p.void = true; saveDB(); toast('اتلغت ' + p.no); render(); return;
+  }
+  if (a === 'appt-filter') { ROUTES.appts.f = t.dataset.f; render(); return; }
+  if (a === 'appt-done') {
+    const ap = apptById(t.dataset.id);
+    if (!ap) return;
+    ap.status = 'تم'; ap.doneAt = todayISO();
+    let extra = '';
+    if (ap.contractId) { const c = contractById(ap.contractId); if (c && c.active) { advanceContract(c); extra = ' والزيارة الجاية اتحجزت'; } }
+    saveDB(); toast('اتقفل الموعد' + extra); render(); return;
+  }
+  if (a === 'appt-cancel') { const ap = apptById(t.dataset.id); if (!ap) return; if (!confirm('إلغاء الموعد؟')) return; ap.status = 'ملغي'; saveDB(); toast('اتلغى الموعد'); render(); return; }
+  if (a === 'appt-reopen') { const ap = apptById(t.dataset.id); if (!ap) return; ap.status = 'قادم'; saveDB(); toast('رجع للجاي'); render(); return; }
+  if (a === 'appt-remind') { const ap = apptById(t.dataset.id); if (!ap) return; ap.reminded = !ap.reminded; saveDB(); render(); return; }
+  if (a === 'warranty-from-job') {
+    const j = jobByNo(t.dataset.no);
+    if (!j) return;
+    warrantyPrefill = { customerId: j.customerId, itemId: '', device: (j.model || (j.type || 'جهاز')), serial: j.serial || '', start: todayISO(), months: 12, note: 'من مهمة ' + j.no, blackMeter: j.blackMeter == null ? '' : j.blackMeter, colorMeter: j.colorMeter == null ? '' : j.colorMeter };
+    go('#/warranty/new');
+    return;
+  }
+  if (a === 'warranty-filter') { ROUTES.warranties.f = t.dataset.f; render(); return; }
+  if (a === 'warranty-preset') { const inp = document.querySelector('form[data-form="warranty"] input[name="months"]'); if (inp) inp.value = t.dataset.m; return; }
   if (a === 'backup-export') { exportBackup(); return; }
   if (a === 'logo-del') { db.settings.logo = ''; saveDB(); render(); return; }
 });
@@ -1475,6 +3215,11 @@ function scrollPicker() { setTimeout(function () { const el = document.getElemen
 function refreshDraftView() {
   const seg = parseHash().seg;
   if (seg === 'sell') V.innerHTML = sellHTML();
+  else if (seg === 'purchase') V.innerHTML = purchaseFormHTML();
+  else if (seg === 'intake') V.innerHTML = intakeFormHTML();
+  else if (seg === 'quote') V.innerHTML = quoteFormHTML();
+  else if (seg === 'contract') V.innerHTML = contractFormHTML();
+  else if (seg === 'device') V.innerHTML = deviceFormHTML();
   else if (seg === 'job') V.innerHTML = jobFormHTML(jobByNo(draft.editNo) || null);
   else render();
 }
@@ -1501,6 +3246,32 @@ document.addEventListener('input', function (e) {
     document.querySelectorAll('#picker .row-item').forEach(r => {
       r.style.display = (!q || r.textContent.toLowerCase().includes(q)) ? '' : 'none';
     });
+    return;
+  }
+  if (t.dataset.live === 'contract-head') { if (!draft) return; draft[t.dataset.f] = t.value; return; }
+  if (t.dataset.live === 'device-head') { if (!draft) return; draft[t.dataset.f] = t.value; return; }
+  if (t.dataset.live === 'intake-head') { if (!draft) return; draft[t.dataset.f] = t.value; return; }
+  if (t.dataset.live === 'quote-head') { if (!draft) return; draft[t.dataset.f] = t.value; return; }
+  if (t.dataset.live === 'quote-line') {
+    if (!draft) return;
+    const i = parseInt(t.dataset.i, 10);
+    draft.lines[i][t.dataset.f] = t.value;
+    const box = t.closest('.line-edit');
+    if (box) { const b = box.querySelector('.line-sum b'); if (b) b.textContent = money(lineTotal(draft.lines[i])); }
+    const tt = document.getElementById('quote-total');
+    if (tt) tt.textContent = money(draft.lines.reduce((a, l) => a + lineTotal(l), 0));
+    return;
+  }
+  if (t.dataset.live === 'purch-head') { if (!draft) return; draft[t.dataset.f] = t.value; return; }
+  if (t.dataset.live === 'ni') { if (!draft) return; draft.ni[t.dataset.f] = t.value; return; }
+  if (t.dataset.live === 'purch-line') {
+    if (!draft) return;
+    const i = parseInt(t.dataset.i, 10);
+    draft.lines[i][t.dataset.f] = t.value;
+    const box = t.closest('.line-edit');
+    if (box) { const b = box.querySelector('.line-sum b'); if (b) b.textContent = money(num(draft.lines[i].qty) * num(draft.lines[i].cost)); }
+    const tt = document.getElementById('purch-total');
+    if (tt) tt.textContent = money(draft.lines.reduce((a, l) => a + num(l.qty) * num(l.cost), 0));
     return;
   }
   if (t.dataset.live === 'sale-head') { if (!draft) return; draft[t.dataset.f] = t.value; return; }
@@ -1538,6 +3309,7 @@ document.addEventListener('change', function (e) {
   if (t.dataset.change === 'ret-inv') { draft.invoiceNo = t.value.trim().toUpperCase(); draft.itemId = ''; render(); return; }
   if (t.dataset.change === 'import-file') { handleImport(t.files && t.files[0]); return; }
   if (t.dataset.change === 'logo') { handleLogo(t.files && t.files[0]); return; }
+  if (t.dataset.change === 'intake-photo') { handleIntakePhoto(t.files && t.files[0]); return; }
 });
 /* forms */
 document.addEventListener('submit', function (e) {
@@ -1596,6 +3368,39 @@ document.addEventListener('submit', function (e) {
     db.expenses.push({ id: uid(), date: get('date') || todayISO(), type: get('type'), desc: get('desc'), amount, method: get('method'), note: get('note') });
     saveDB(); toast('اتحفظ المصروف'); render(); return;
   }
+  if (kind === 'purchpay') {
+    const p = purchaseById(id);
+    if (!p) return toast('الفاتورة مش موجودة', true);
+    const amount = num(get('amount'));
+    if (!amount) return toast('اكتب المبلغ', true);
+    if (!Array.isArray(p.payments)) p.payments = [];
+    p.payments.push({ date: get('date') || todayISO(), amount, method: get('method'), note: get('note') });
+    saveDB(); toast('اتسجلت الدفعة'); render(); return;
+  }
+  if (kind === 'appt') {
+    const date = get('date') || todayISO();
+    const what = get('what');
+    if (!what) return toast('اكتب الموعد بخصوص إيه', true);
+    const base = { date, time: get('time'), customerId: get('customerId'), type: get('type'), what, place: get('place'), note: get('note') };
+    if (!id) db.appointments.push(Object.assign({ id: uid(), status: 'قادم', reminded: false, createdAt: new Date().toISOString() }, base));
+    else Object.assign(apptById(id), base);
+    saveDB(); toast('اتحفظ الموعد'); go('#/appts'); return;
+  }
+  if (kind === 'warranty') {
+    const device = get('device');
+    if (!device) return toast('اكتب اسم الجهاز', true);
+    const base = { customerId: get('customerId'), itemId: get('itemId'), device, serial: get('serial'), start: get('start') || todayISO(), months: num(get('months')) || 12, note: get('note'), blackMeter: get('blackMeter') === '' ? '' : num(get('blackMeter')), colorMeter: get('colorMeter') === '' ? '' : num(get('colorMeter')) };
+    if (!id) db.warranties.push(Object.assign({ id: uid(), createdAt: new Date().toISOString() }, base));
+    else Object.assign(warrantyById(id), base);
+    saveDB(); toast('اتحفظ الضمان'); go('#/warranties'); return;
+  }
+  if (kind === 'reading') {
+    const w = warrantyById(id);
+    if (!w) return toast('الضمان مش موجود', true);
+    if (!Array.isArray(w.readings)) w.readings = [];
+    w.readings.push({ date: get('date') || todayISO(), black: num(get('black')), color: num(get('color')) });
+    saveDB(); toast('اتسجلت القراءة'); render(); return;
+  }
   if (kind === 'settings') {
     Object.assign(db.settings, { biz: get('biz') || db.settings.biz, owner: get('owner') || db.settings.owner, phone: arDigits(get('phone')) || db.settings.phone, address: get('address'), taxNo: get('taxNo') });
     saveDB(); toast('اتحفظت الإعدادات'); render(); return;
@@ -1616,6 +3421,32 @@ function handleLogo(file) {
       ctx.drawImage(img, 0, 0, c.width, c.height);
       db.settings.logo = c.toDataURL('image/jpeg', 0.82);
       saveDB(); toast('اتحفظ اللوجو'); render();
+    };
+    img.onerror = function () { toast('مش قادر أقرأ الصورة', true); };
+    img.src = reader.result;
+  };
+  reader.readAsDataURL(file);
+}
+/* intake photo */
+function handleIntakePhoto(file) {
+  if (!file || !draft) return;
+  const reader = new FileReader();
+  reader.onload = function () {
+    const img = new Image();
+    img.onload = function () {
+      const max = 1000;
+      const scale = Math.min(1, max / Math.max(img.width, img.height));
+      const c = document.createElement('canvas');
+      c.width = Math.round(img.width * scale); c.height = Math.round(img.height * scale);
+      c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+      const dataUrl = c.toDataURL('image/jpeg', 0.65);
+      const key = 'ph-' + uid();
+      PHOTO_DB.put(key, dataUrl).then(() => {
+        draft.photos = draft.photos || [];
+        draft.photos.push({ key, src: dataUrl });
+        refreshDraftView();
+        toast('اتضافت الصورة');
+      }).catch(() => toast('الجهاز رفض يحفظ الصورة', true));
     };
     img.onerror = function () { toast('مش قادر أقرأ الصورة', true); };
     img.src = reader.result;
@@ -1652,8 +3483,9 @@ document.getElementById('btnback').addEventListener('click', back);
 loadDB();
 if (!location.hash) location.hash = '#/home';
 render();
-</script>
-<script>
+/* account: only touch the network if he signed in before */
+try { if (syncCfg().uid) { AUTH.init().then(() => { if (syncCfg().enabled) scheduleSync(); }); } } catch (e) { }
+</script><script>
 if ("serviceWorker" in navigator) {
   window.addEventListener("load", function () {
     navigator.serviceWorker.register("sw.js").catch(function () {});
@@ -1661,5 +3493,4 @@ if ("serviceWorker" in navigator) {
   });
 }
 </script>
-</body>
-</html>
+</body></html>
