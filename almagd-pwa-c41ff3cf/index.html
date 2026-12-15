@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#0d5c63">
 <meta name="mobile-web-app-capable" content="yes">
-<meta name="almagd-build" content="v11-2026-12-15">
+<meta name="almagd-build" content="v12-2026-12-15">
 <title>المجد جروب - إدارة الشغل</title>
 <style>
 :root{
@@ -688,7 +688,7 @@ function updateSaleTotal() {
   const el = document.getElementById('sale-total');
   if (el) el.textContent = money(total);
 }
-function saveSale() {
+async function saveSale() {
   if (!draft) return;
   const d = draft;
   if (!d.lines.length) return toast('ضيف صنف واحد على الأقل', true);
@@ -711,19 +711,22 @@ function saveSale() {
     db.customers.push(c);
     customerId = c.id;
   }
-  const no = bumpInvoice();
+  const nn = syncNumbersOn() ? await takeNo('invoice') : takeNoLocal('invoice');
+  const no = nn.no;
   const sale = {
     id: uid(), no, date: d.date || todayISO(), customerId: customerId === '__new' ? '' : customerId,
     site: d.site.trim(), note: d.note.trim(),
     lines: d.lines.map(l => ({ itemId: l.itemId, qty: num(l.qty), price: num(l.price), disc: num(l.disc) })),
     void: false, createdAt: new Date().toISOString()
   };
+  if (nn.temp) sale.noTemp = true;
   db.sales.push(sale);
   const paid = num(d.paid);
   if (paid) {
     db.payments.push({ id: uid(), date: sale.date, type: 'فاتورة بيع', ref: no, amount: paid, method: 'نقدي', note: '', customerId: sale.customerId });
   }
   saveDB();
+  if (nn.temp) flushPendingNos();
   draft = null;
   toast('اتحفظت الفاتورة ' + no);
   go('#/invoice/' + no);
@@ -1016,7 +1019,7 @@ function jobFormHTML(j) {
     (d.pickerOpen ? '' : '<div class="totalbar"><span class="lbl">إجمالي المهمة</span><span class="amt" id="job-total">' + money(total) + '</span></div>') +
     '<div class="btnrow"><button class="btn btn-primary btn-block" data-act="job-save"> حفظ المهمة</button></div>';
 }
-function saveJob() {
+async function saveJob() {
   if (!draft) return;
   const d = draft;
   const isEdit = !!d.editNo;
@@ -1043,12 +1046,14 @@ function saveJob() {
     Object.assign(j, { date: d.date, type: d.type, customerId: customerId === '__new' ? '' : customerId, site: d.site.trim(), model: d.model.trim(), serial: d.serial.trim(), desc: d.desc.trim(), status: d.status, labor: num(d.labor), note: d.note.trim(), nextNeed: String(d.nextNeed || '').trim(), parts, blackMeter: d.blackMeter === '' ? '' : num(d.blackMeter), colorMeter: d.colorMeter === '' ? '' : num(d.colorMeter) });
     saveDB(); draft = null; toast('اتعدلت المهمة ' + j.no); go('#/job/' + j.no); return;
   }
-  const no = bumpJob();
+  const nn = syncNumbersOn() ? await takeNo('job') : takeNoLocal('job');
+  const no = nn.no;
   const job = { id: uid(), no, date: d.date || todayISO(), type: d.type, customerId: customerId === '__new' ? '' : customerId, site: d.site.trim(), model: d.model.trim(), serial: d.serial.trim(), desc: d.desc.trim(), status: d.status, labor: num(d.labor), note: d.note.trim(), nextNeed: String(d.nextNeed || '').trim(), parts, blackMeter: d.blackMeter === '' ? '' : num(d.blackMeter), colorMeter: d.colorMeter === '' ? '' : num(d.colorMeter), void: false, createdAt: new Date().toISOString() };
+  if (nn.temp) job.noTemp = true;
   db.jobs.push(job);
   const paid = num(d.paid);
   if (paid) db.payments.push({ id: uid(), date: job.date, type: 'مهمة خدمة', ref: no, amount: paid, method: 'نقدي', note: '', customerId: job.customerId });
-  saveDB(); draft = null; toast('اتحفظت المهمة ' + no); go('#/job/' + no);
+  saveDB(); if (nn.temp) flushPendingNos(); draft = null; toast('اتحفظت المهمة ' + no); go('#/job/' + no);
 }
 /* ============ FAULTS KB ============ */
 ROUTES.faults = function () {
@@ -2518,10 +2523,26 @@ const SYNC = {
     return n;
   },
 
+  /* first sign-in: raise the account counter to where the phone already is */
+  async setCounterIfLower(kind, n) {
+    const c = this.cfg();
+    if (!this.ready() || !n) return false;
+    this.net = this.net || makeNet(c);
+    const docPath = 'projects/' + c.projectId + '/databases/(default)/documents/almagd/' + c.uid + '/meta/' + kind;
+    for (let i = 0; i < 3; i++) {
+      let cur = 0, etag = null;
+      try { const d = await this.net.get(docPath); if (d) { cur = num(d.value); etag = d.etag; } } catch (e) { }
+      if (cur >= n) return false;
+      try { await this.net.putIfUnchanged(docPath, { v: n }, etag); return true; } catch (e) { }
+    }
+    return false;
+  },
+
   /* server-side numbering: allocate a number that no other device can take */
   async allocNumber(kind) {
     const c = this.cfg();
     if (!this.ready()) return null;
+    this.net = this.net || makeNet(c);
     const docPath = 'projects/' + c.projectId + '/databases/(default)/documents/almagd/' + c.uid + '/meta/' + kind;
     for (let attempt = 0; attempt < 3; attempt++) {
       let cur = 0, etag = null;
@@ -2608,7 +2629,35 @@ function syncCfg() {
 }
 
 const AUTH = {
-  sdk: null, user: null, loading: false, lastErr: '', tried: false,
+  sdk: null, user: null, loading: false, lastErr: '', tried: false, started: false, initing: false, resolving: false,
+
+  /* an installed app on Android cannot hand a popup result back to the page:
+     there we go straight to a full-page redirect instead. */
+  standalone() {
+    try {
+      if (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) return true;
+      if (window.matchMedia && window.matchMedia('(display-mode: minimal-ui)').matches) return true;
+    } catch (e) { }
+    return navigator.standalone === true;
+  },
+
+  /* the single place the signed-in user is stored, whichever way they signed in */
+  applyUser(u) {
+    this.user = u || null;
+    const c = syncCfg();
+    if (u) {
+      c.uid = u.uid;
+      c.email = u.email || '';
+      c.projectId = FIREBASE_CONFIG.projectId;
+      c.apiKey = FIREBASE_CONFIG.apiKey;
+      c.authDomain = FIREBASE_CONFIG.authDomain;
+      try { u.getIdToken().then(t => { SYNC.token = t; }).catch(() => { }); } catch (e) { }
+    } else {
+      SYNC.token = null;
+      if (c.enabled) c.enabled = false;
+    }
+    persistOnly();
+  },
 
   async load() {
     if (this.sdk) return this.sdk;
@@ -2622,38 +2671,37 @@ const AUTH = {
       const auth = authMod.getAuth(app);
       try { await authMod.setPersistence(auth, authMod.browserLocalPersistence); } catch (e) { }
       this.sdk = { auth: auth, m: authMod };
+      try { localStorage.setItem('almagd.fb', '1'); } catch (e) { }
       return this.sdk;
     } finally { this.loading = false; }
   },
 
   /* runs at boot: restores a previous sign-in if there is one. Silent when offline. */
   async init() {
-    if (this.tried) return;
-    this.tried = true;
+    if (this.started || this.initing) return;
+    this.initing = true;
+    this.resolving = true;
     try {
       const s = await this.load();
+      this.started = true;
+      this.tried = true;
       s.m.onAuthStateChanged(s.auth, async (u) => {
-        this.user = u || null;
-        const c = syncCfg();
-        if (u) {
-          try { SYNC.token = await u.getIdToken(); } catch (e) { SYNC.token = null; }
-          c.uid = u.uid;
-          c.email = u.email || '';
-          c.projectId = FIREBASE_CONFIG.projectId;
-          c.apiKey = FIREBASE_CONFIG.apiKey;
-          c.authDomain = FIREBASE_CONFIG.authDomain;
-          persistOnly();
-          if (parseHash().seg === 'account') render();
-        } else {
-          SYNC.token = null;
-          if (c.enabled) { c.enabled = false; persistOnly(); }
-          if (parseHash().seg === 'account') render();
-        }
+        this.applyUser(u);
+        if (u) { try { SYNC.token = await u.getIdToken(); } catch (e) { } }
+        if (parseHash().seg === 'account') render();
       });
       const res = await s.m.getRedirectResult(s.auth).catch(() => null);
-      if (res && res.user) toast('اتسجل الدخول');
+      if (res && res.user) {
+        this.applyUser(res.user);
+        toast('اتسجل الدخول');
+        if (parseHash().seg === 'account') render();
+      }
     } catch (e) {
       this.lastErr = String(e.message || e);
+    } finally {
+      this.initing = false;
+      this.resolving = false;
+      if (parseHash().seg === 'account') render();
     }
   },
 
@@ -2661,18 +2709,26 @@ const AUTH = {
     const s = await this.load();
     const p = new s.m.GoogleAuthProvider();
     p.setCustomParameters({ prompt: 'select_account' });
+    if (this.standalone()) {
+      try { await s.m.signInWithRedirect(s.auth, p); return { ok: false, redirect: true }; }
+      catch (e) { return { ok: false, msg: arabicAuthError(String(e && e.code || '')) }; }
+    }
     try {
       const res = await s.m.signInWithPopup(s.auth, p);
       if (res && res.user) {
-        SYNC.token = await res.user.getIdToken();
+        this.applyUser(res.user);
+        try { SYNC.token = await res.user.getIdToken(); } catch (e) { }
         return { ok: true };
       }
       return { ok: false, msg: 'مفيش حساب' };
     } catch (e) {
       const code = String(e.code || '');
-      if (/popup-blocked|popup-closed-by-user|cancelled-popup-request|operation-not-supported/.test(code)) {
-        await s.m.signInWithRedirect(s.auth, p);
-        return { ok: false, redirect: true };
+      if (/popup-blocked|operation-not-supported|operation-not-allowed|unsupported/.test(code)) {
+        try { await s.m.signInWithRedirect(s.auth, p); return { ok: false, redirect: true }; }
+        catch (e2) { return { ok: false, msg: arabicAuthError(String(e2 && e2.code || '')) }; }
+      }
+      if (/popup-closed-by-user|cancelled-popup-request/.test(code)) {
+        return { ok: false, msg: 'نافذة جوجل اتقفلت قبل ما التسجيل يخلص. جرب تاني.' };
       }
       return { ok: false, msg: arabicAuthError(code) };
     }
@@ -2734,11 +2790,12 @@ function scheduleSync() {
   syncTimer = setTimeout(async () => {
     syncTimer = null;
     if (!navigator.onLine) return;
+    await flushPendingNos();
     await SYNC.syncNow();
     if (parseHash().seg === 'account') render();
   }, 12000);
 }
-window.addEventListener('online', () => { const c = syncCfg(); if (c.enabled && AUTH.user) scheduleSync(); });
+window.addEventListener('online', () => { const c = syncCfg(); if (c.enabled && AUTH.user) { flushPendingNos().then(() => scheduleSync()); } });
 
 /* every save schedules a sync; nothing else changes */
 const saveDBLocal = saveDB;
@@ -2750,6 +2807,11 @@ saveDB = function () {
 
 /* ---- screen ---- */
 ROUTES.account = function () {
+  if (!AUTH.started) AUTH.init();
+  if (!AUTH.started && (AUTH.resolving || AUTH.initing)) {
+    return head('الحساب والمزامنة', 'اختياري — البرنامج شغال من غيره') +
+      '<div class="card"><h3>بيتم تسجيل الدخول…</h3><div class="small muted">استنى ثانية، بنشوف حسابك.</div></div>';
+  }
   const c = syncCfg();
   const signed = !!AUTH.user;
   let body = '';
@@ -2830,6 +2892,7 @@ document.addEventListener('click', async function (e) {
     persistOnly();
     SYNC.lastError = '';
     const n = await SYNC.pushEverything();
+    if (!SYNC.lastError) await seedServerCounters();
     const failed = !!SYNC.lastError;
     if (failed) { c.enabled = false; c.decided = false; persistOnly(); }
     else { c.decided = true; c.lastSync = new Date().toISOString(); persistOnly(); }
@@ -2871,6 +2934,82 @@ document.addEventListener('click', async function (e) {
     return;
   }
 }, true);
+/* ============ DOCUMENT NUMBERS (safe on two devices) ============ */
+/* With sync off: local counter, exactly as before.
+   With sync on: the number comes from the account (one counter, so two devices
+   can never pick the same one). Offline: a clearly temporary number, replaced
+   with the real one as soon as the account answers. */
+const NO_PREFIX = { invoice: 'S-', job: 'J-' };
+/* Ship switch: false = numbers stay local exactly as before (v11 behaviour).
+   Flip to true only when the parent says the numbering pass ships. */
+let NUMBERS_LIVE = false;
+
+function syncNumbersOn() {
+  if (!NUMBERS_LIVE) return false;
+  const c = (typeof syncCfg === 'function') ? syncCfg() : {};
+  return !!(c.enabled && typeof AUTH !== 'undefined' && AUTH.user && typeof SYNC !== 'undefined');
+}
+/* the plain local path stays synchronous, so nothing about the app changes when sync is off */
+function takeNoLocal(kind) {
+  const n = num(db.counters[kind]) + 1;
+  db.counters[kind] = n;
+  return { no: NO_PREFIX[kind] + pad3(n), temp: false };
+}
+async function takeNo(kind) {
+  const c = (typeof syncCfg === 'function') ? syncCfg() : {};
+  const localNext = () => { const n = num(db.counters[kind]) + 1; db.counters[kind] = n; return n; };
+  const canSync = c.enabled && typeof AUTH !== 'undefined' && AUTH.user && typeof SYNC !== 'undefined';
+  if (canSync) {
+    let n = null;
+    try { n = await SYNC.allocNumber(kind); } catch (e) { n = null; }
+    if (n) {
+      if (num(db.counters[kind]) < n) db.counters[kind] = n;
+      return { no: NO_PREFIX[kind] + pad3(n), temp: false };
+    }
+    return { no: NO_PREFIX[kind] + 'مؤقت' + localNext(), temp: true };
+  }
+  return { no: NO_PREFIX[kind] + pad3(localNext()), temp: false };
+}
+
+/* first sign-in: the account counter starts where the phone already is */
+async function seedServerCounters() {
+  if (typeof SYNC === 'undefined' || !AUTH.user) return;
+  const maxOf = (coll) => (db[coll] || []).reduce((m, r) => {
+    const n = parseInt(String(r.no || '').replace(/[^0-9]/g, ''), 10);
+    return isFinite(n) && n > m ? n : m;
+  }, 0);
+  try { await SYNC.setCounterIfLower('invoice', maxOf('sales')); } catch (e) { }
+  try { await SYNC.setCounterIfLower('job', maxOf('jobs')); } catch (e) { }
+}
+
+/* replace every temporary number with a real one from the account */
+async function flushPendingNos() {
+  if (typeof SYNC === 'undefined') return 0;
+  const c = (typeof syncCfg === 'function') ? syncCfg() : {};
+  if (!c.enabled || !AUTH.user) return 0;
+  let fixed = 0;
+  for (const pair of [['invoice', 'sales'], ['job', 'jobs']]) {
+    const kind = pair[0], coll = pair[1];
+    for (const rec of (db[coll] || [])) {
+      if (!rec.noTemp) continue;
+      let n = null;
+      try { n = await SYNC.allocNumber(kind); } catch (e) { n = null; }
+      if (!n) continue;
+      const old = rec.no;
+      rec.no = NO_PREFIX[kind] + pad3(n);
+      delete rec.noTemp;
+      if (num(db.counters[kind]) < n) db.counters[kind] = n;
+      (db.payments || []).forEach(p => { if (p.ref === old) p.ref = rec.no; });
+      fixed++;
+    }
+  }
+  if (fixed) {
+    saveDBLocal();
+    toast('اتظبطت ' + fixed + ' أرقام مؤقتة');
+    render();
+  }
+  return fixed;
+}
 /* ============ PRINT DOCUMENTS ============ */
 function docHead(title, sub) {
   const s = db.settings;
@@ -3061,10 +3200,10 @@ document.addEventListener('click', function (e) {
   }
   if (a === 'sale-add-line') { if (!draft) return; draft.pickerOpen = true; draft.pickerQ = ''; refreshDraftView(); scrollPicker(); setTimeout(() => { const i = document.getElementById('picker-q'); if (i) i.focus(); }, 60); return; }
   if (a === 'sale-del-line') { if (!draft) return; draft.lines.splice(parseInt(t.dataset.i, 10), 1); refreshDraftView(); return; }
-  if (a === 'sale-save') { if (saving) return; saving = true; try { saveSale(); } finally { saving = false; } return; }
+  if (a === 'sale-save') { if (saving) return; saving = true; Promise.resolve(saveSale()).catch(err => toast(String(err && err.message || err), true)).finally(() => { saving = false; }); return; }
   if (a === 'job-add-part') { if (!draft) return; draft.pickerOpen = true; draft.pickerQ = ''; refreshDraftView(); scrollPicker(); return; }
   if (a === 'job-del-part') { if (!draft) return; draft.parts.splice(parseInt(t.dataset.i, 10), 1); refreshDraftView(); return; }
-  if (a === 'job-save') { if (saving) return; saving = true; try { saveJob(); } finally { saving = false; } return; }
+  if (a === 'job-save') { if (saving) return; saving = true; Promise.resolve(saveJob()).catch(err => toast(String(err && err.message || err), true)).finally(() => { saving = false; }); return; }
   if (a === 'ret-save') { if (saving) return; saving = true; try { saveReturn(); } finally { saving = false; } return; }
   if (a === 'print-sale') { printSale(t.dataset.no); return; }
   if (a === 'print-job') { printJob(t.dataset.no); return; }
@@ -3484,7 +3623,7 @@ loadDB();
 if (!location.hash) location.hash = '#/home';
 render();
 /* account: only touch the network if he signed in before */
-try { if (syncCfg().uid) { AUTH.init().then(() => { if (syncCfg().enabled) scheduleSync(); }); } } catch (e) { }
+try { if (syncCfg().uid || localStorage.getItem('almagd.fb')) { AUTH.init().then(() => { if (syncCfg().enabled) scheduleSync(); }); } } catch (e) { }
 </script><script>
 if ("serviceWorker" in navigator) {
   window.addEventListener("load", function () {
