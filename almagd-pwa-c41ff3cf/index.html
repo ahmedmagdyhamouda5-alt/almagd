@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#0d5c63">
 <meta name="mobile-web-app-capable" content="yes">
-<meta name="almagd-build" content="v15-2026-12-16">
+<meta name="almagd-build" content="v16-2026-12-16">
 <title>المجد جروب - إدارة الشغل</title>
 <style>
 :root{
@@ -1567,7 +1567,7 @@ ROUTES.more = function () {
     ['', 'عروض الأسعار', '#/quotes', db.quotes.filter(q => q.status === 'مفتوح').length + ' مستني رد'],
     ['', 'إيصالات الاستلام', '#/intakes', db.intakes.length + ' إيصال'],
     ['', 'فواتير المشتريات', '#/purchases', suppliersOutstanding() > 0 ? 'مستحق ' + money(suppliersOutstanding()) : 'كلها مسددة'],
-    ['', 'الآجل', '#/credit', fmt(outstandingInvoices().length) + ' فاتورة عليها باقي'],
+    ['', 'الآجل', '#/credit', fmt(outstandingCredit().length) + ' فاتورة أو مهمة عليها باقي'],
     ['', 'المدفوعات', '#/payments', money(db.payments.reduce((a, p) => a + num(p.amount), 0))],
     ['', 'المرتجعات', '#/returns', db.returns.length + ' مرتجع'],
     ['', 'المصاريف', '#/expenses', money(db.expenses.reduce((a, e) => a + num(e.amount), 0))],
@@ -2548,7 +2548,7 @@ function finishSourceTotals(s) {
 }
 function reportTotalsBase() { return {sales:0,returns:0,cogs:0,labourRev:0,partsRev:0,jobsCost:0,expenses:0,purchases:0,supply:0,collections:0,creditMethodTotal:0,creditMethodRows:0,supplierPaid:0,unknownLines:0,unknownParts:0,estimatedCosts:0}; }
 function monthStats(mk) {
-  const s = {...reportTotalsBase(),mk,supply:monthSupplyValue(mk),custDue:totalCustomerDue(),invoiceOutstanding:dueRowsTotal(outstandingInvoices()),supDue:suppliersOutstanding()};
+  const s = {...reportTotalsBase(),mk,supply:monthSupplyValue(mk),custDue:totalCustomerDue(),creditOutstanding:dueRowsTotal(outstandingCredit()),supDue:suppliersOutstanding()};
   activeSales().forEach(x => {
     if (monthKey(x.date) !== mk) return;
     const st = saleStats(x); s.sales += st.rev; s.cogs += st.cost; s.unknownLines += st.unknown; s.estimatedCosts += st.estimated;
@@ -2574,19 +2574,19 @@ function monthStats(mk) {
 function sourcePeriodStats(months) {
   const sum = {...reportTotalsBase()};
   months.forEach(m => { const s = monthStats(m); Object.keys(sum).forEach(k => { sum[k] += s[k]; }); });
-  return {...finishSourceTotals(sum),invoiceOutstanding:dueRowsTotal(outstandingInvoices())};
+  return {...finishSourceTotals(sum),creditOutstanding:dueRowsTotal(outstandingCredit())};
 }
 function creditReportRows(s) {
-  return [['باقي فواتير البيع الآجل (الآن)',money(s.invoiceOutstanding)], ['التحصيل المستلم في الفترة',money(s.collections)],
+  return [['باقي الفواتير والمهام (الآن)',money(s.creditOutstanding)], ['التحصيل المستلم في الفترة',money(s.collections)],
     ...(s.creditMethodRows ? [['قيود قديمة بطريقة «آجل» (خارج التحصيل)',money(s.creditMethodTotal)]] : [])];
 }
 function creditReportCard(s) {
   return '<section class="card tight" data-credit-report><h3>الآجل والتحصيل</h3>' + creditReportRows(s).map(([label,value]) => row2(label,value)).join('') +
-    '<div class="tiny muted">باقي الفواتير ده رصيد دلوقتي، مش تحصيل في الفترة. الإيراد والربح مش نفس الفلوس اللي اتقبضت.</div>' +
+    '<div class="tiny muted">باقي الفواتير والمهام ده رصيد دلوقتي، مش تحصيل في الفترة. الإيراد والربح مش نفس الفلوس اللي اتقبضت.</div>' +
     '<div class="btnrow"><button class="btn btn-sm" data-act="go" data-href="#/credit">افتح كشف الآجل</button></div></section>';
 }
 function printCreditReport(s) {
-  return '<h2 style="font-size:1rem;margin-top:10px">الآجل والتحصيل</h2><table><tbody>' + creditReportRows(s).map(([label,value]) => '<tr><th style="width:78mm">' + esc(label) + '</th><td class="num">' + esc(value) + '</td></tr>').join('') + '</tbody></table><p>الآجل رصيد الفواتير الآن، مش فلوس اتحصلت في الفترة.</p>';
+  return '<h2 style="font-size:1rem;margin-top:10px">الآجل والتحصيل</h2><table><tbody>' + creditReportRows(s).map(([label,value]) => '<tr><th style="width:78mm">' + esc(label) + '</th><td class="num">' + esc(value) + '</td></tr>').join('') + '</tbody></table><p>الآجل رصيد الفواتير والمهام الآن، مش فلوس اتحصلت في الفترة.</p>';
 }
 function reportCash(value) { return value == null ? 'غير مكتمل' : money(value); }
 function incomeRows(s) {
@@ -3532,7 +3532,7 @@ function restoreAppAuth() {
   if (LOCK.locked()) return;
   try { if (syncCfg().uid || localStorage.getItem('almagd.fb')) AUTH.init().then(() => { if (syncCfg().enabled) scheduleSync(); }); } catch (e) { }
 }
-/* ============ SALES RECEIVABLES ============ */
+/* ============ CUSTOMER RECEIVABLES ============ */
 function validInvoiceDueDate(value) {
   const s = String(value || '');
   if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return '';
@@ -3545,8 +3545,16 @@ function invoiceCreditDueDate(s) {
   const p = db.payments.filter(x => x.ref === s.no && validInvoiceDueDate(x.dueDate)).sort((a,b) => String(b.updatedAt || b.date).localeCompare(String(a.updatedAt || a.date)))[0];
   return p ? validInvoiceDueDate(p.dueDate) : '';
 }
-function outstandingInvoices() {
-  return activeSales().map(s => ({s, due:saleDue(s)})).filter(x => x.due > 0).sort((a,b) => String(a.s.date || '9999').localeCompare(String(b.s.date || '9999')) || String(a.s.no).localeCompare(String(b.s.no),undefined,{numeric:true}));
+function creditRow(doc, kind) {
+  if (!doc || doc.void) return null;
+  const sale = kind === 'invoice';
+  const due = sale ? saleDue(doc) : jobDue(doc);
+  if (due <= 0) return null;
+  return {doc,kind,due,total:sale ? saleTotal(doc) : jobTotal(doc),paid:sale ? salePaid(doc) : jobPaid(doc)};
+}
+function outstandingCredit() {
+  return [...db.sales.map(s => creditRow(s,'invoice')), ...db.jobs.map(j => creditRow(j,'job'))].filter(Boolean).sort((a,b) =>
+    String(a.doc.date || '9999').localeCompare(String(b.doc.date || '9999')) || String(a.doc.no).localeCompare(String(b.doc.no),undefined,{numeric:true}));
 }
 function dueRowsTotal(rows) { return cashRound(rows.reduce((n,x) => n + x.due, 0)); }
 function totalCustomerDue() { return cashRound(db.customers.reduce((n,c) => n + Math.max(0,customerDue(c.id)),0)); }
@@ -3554,35 +3562,49 @@ function invoiceTermsText(s) {
   const date = invoiceCreditDueDate(s);
   return [date ? 'ميعاد السداد: ' + fmtDate(date) : '', s.paymentTerms ? 'شروط السداد: ' + String(s.paymentTerms) : ''].filter(Boolean).join(' • ');
 }
+function creditDifferenceNote(rows, customer) {
+  const total = dueRowsTotal(rows);
+  const existing = customer == null ? totalCustomerDue() : (custById(customer) ? Math.max(0,customerDue(customer)) : 0);
+  if (total === existing) return '';
+  const registered = dueRowsTotal(rows.filter(x => custById(x.doc.customerId)));
+  const unassigned = total !== registered, offsets = existing !== registered;
+  return 'الفرق عن مستحق العملاء: ' + (unassigned ? 'القائمة فيها فواتير أو مهام من غير عميل مسجل' : '') + (unassigned && offsets ? '، و' : '') + (offsets ? 'حساب العملاء بيخصم أرصدة العملاء الدائنة' : '') + '.';
+}
 ROUTES.credit = function (r = parseHash()) {
   const customer = r.arg === 'customer' ? qVal(r.q,'customer') : null;
-  const all = outstandingInvoices();
-  const rows = customer == null ? all : all.filter(x => String(x.s.customerId || '') === customer);
+  const all = outstandingCredit();
+  const rows = customer == null ? all : all.filter(x => String(x.doc.customerId || '') === customer);
   const displayName = id => id ? (custById(id) ? custName(id) : 'عميل مش موجود في الدليل') : 'بدون عميل مسجل';
   const groups = new Map();
-  if (customer == null) rows.forEach(x => { const id = x.s.customerId || ''; if (!groups.has(id)) groups.set(id, []); groups.get(id).push(x); });
+  if (customer == null) rows.forEach(x => { const id = x.doc.customerId || ''; if (!groups.has(id)) groups.set(id, []); groups.get(id).push(x); });
   const today = todayISO();
   const html = rows.map(x => {
-    const s = x.s, date = invoiceCreditDueDate(s), late = !!date && date < today;
+    const s = x.doc, invoice = x.kind === 'invoice', label = invoice ? 'فاتورة بيع' : 'مهمة';
+    const date = invoiceCreditDueDate(s), late = !!date && date < today;
     const age = validInvoiceDueDate(s.date) ? Math.max(0,dayDiff(s.date,today)) : null;
-    return '<article class="card tight" data-credit-invoice="' + esc(s.no) + '">' +
-      '<button class="row-item" data-act="go" data-href="#/invoice/' + esc(s.no) + '"><div class="grow"><div class="name">فاتورة <bdi>' + esc(s.no) + '</bdi> • ' + esc(displayName(s.customerId)) + '</div><div class="meta">' + esc(fmtDate(s.date) || 'من غير تاريخ') + ' • ' + (age == null ? 'العمر مش معروف' : 'بقالها ' + fmt(age) + ' يوم') + (late ? ' • <span class="chip chip-danger">السداد متأخر</span>' : '') + '</div></div><span class="chev">‹</span></button>' +
+    return '<article class="card tight" data-credit-record="' + esc(s.no) + '" data-credit-kind="' + x.kind + '">' +
+      '<button class="row-item" data-act="go" data-href="#/' + x.kind + '/' + esc(s.no) + '"><div class="grow"><div class="name">' + label + ' <bdi>' + esc(s.no) + '</bdi> • ' + esc(displayName(s.customerId)) + '</div><div class="meta">' + esc(fmtDate(s.date) || 'من غير تاريخ') + ' • ' + (age == null ? 'العمر مش معروف' : 'بقاله ' + fmt(age) + ' يوم') + (late ? ' • <span class="chip chip-danger">السداد متأخر</span>' : '') + '</div></div><span class="chev">‹</span></button>' +
       '<div class="tiny muted" style="margin-top:6px">' + esc(invoiceTermsText(s) || 'ميعاد السداد مش محدد') + '</div>' +
-      '<div class="small" style="margin:6px 0">الإجمالي <bdi class="num">' + money(saleTotal(s)) + '</bdi> • المدفوع <bdi class="num">' + money(salePaid(s)) + '</bdi> • الباقي <bdi class="num"><b>' + money(x.due) + '</b></bdi></div>' +
-      (!s.noTemp && (custById(s.customerId) || {}).phone ? '<div class="btnrow"><button class="btn btn-sm" data-act="credit-wa" data-no="' + esc(s.no) + '">تذكير على واتساب</button></div>' : '') + '</article>';
+      '<div class="small" style="margin:6px 0">الإجمالي <bdi class="num">' + money(x.total) + '</bdi> • المدفوع <bdi class="num">' + money(x.paid) + '</bdi> • الباقي <bdi class="num"><b>' + money(x.due) + '</b></bdi></div>' +
+      (!s.noTemp && (custById(s.customerId) || {}).phone ? '<div class="btnrow"><button class="btn btn-sm" data-act="credit-wa" data-kind="' + x.kind + '" data-no="' + esc(s.no) + '">تذكير على واتساب</button></div>' : '') + '</article>';
   }).join('');
-  const statements = [...groups].map(([id,list]) => '<button class="row-item" data-act="go" data-href="#/credit/customer?customer=' + encodeURIComponent(id) + '"><div class="grow"><div class="name">' + esc(displayName(id)) + '</div><div class="meta">' + fmt(list.length) + ' فاتورة</div></div><div class="end num">' + money(dueRowsTotal(list)) + '</div><span class="chev">‹</span></button>').join('');
-  const total = dueRowsTotal(rows), customerTotal = totalCustomerDue();
-  return (customer != null ? '<button class="backlink" data-act="go" data-href="#/credit">‹ كل فواتير الآجل</button>' : '') +
-    head(customer == null ? 'الآجل' : 'كشف آجل: ' + esc(displayName(customer)), 'فواتير البيع اللي لسه عليها باقي، من الأقدم للأحدث') +
-    '<section class="card tight" data-credit-summary>' + row2('<b>إجمالي باقي الفواتير</b>', '<bdi class="num"><b>' + money(total) + '</b></bdi>') +
-    (customer == null && customerTotal !== total ? row2('مستحق على العملاء في الحسابات', '<bdi class="num">' + money(customerTotal) + '</bdi>') + '<div class="tiny muted">حساب العملاء بيشمل المهام والتسويات ومش بيشمل الفواتير من غير عميل. إجمالي الآجل هنا للفواتير بس.</div>' : '') + '</section>' +
-    '<div class="section">الفواتير المفتوحة</div>' + (html || emptyBox('مفيش فواتير عليها باقي')) +
+  const statements = [...groups].map(([id,list]) => {
+    const n = list.filter(x => x.kind === 'invoice').length, j = list.length - n;
+    const detail = [n ? fmt(n) + ' فاتورة' : '', j ? fmt(j) + ' مهمة' : ''].filter(Boolean).join(' • ');
+    return '<button class="row-item" data-act="go" data-href="#/credit/customer?customer=' + encodeURIComponent(id) + '"><div class="grow"><div class="name">' + esc(displayName(id)) + '</div><div class="meta">' + detail + '</div></div><div class="end num">' + money(dueRowsTotal(list)) + '</div><span class="chev">‹</span></button>';
+  }).join('');
+  const note = creditDifferenceNote(rows, customer);
+  return (customer != null ? '<button class="backlink" data-act="go" data-href="#/credit">‹ كل الآجل</button>' : '') +
+    head(customer == null ? 'الآجل' : 'كشف آجل: ' + esc(displayName(customer)), 'فواتير البيع والمهام اللي لسه عليها باقي، من الأقدم للأحدث') +
+    '<section class="card tight" data-credit-summary>' + row2('<b>إجمالي الباقي</b>', '<bdi class="num"><b>' + money(dueRowsTotal(rows)) + '</b></bdi>') +
+    (note ? '<div class="tiny muted">' + esc(note) + '</div>' : '') + '</section>' +
+    '<div class="section">فواتير ومهام عليها باقي</div>' + (html || emptyBox('مفيش فواتير أو مهام عليها باقي')) +
     (statements ? '<div class="section">كشوف الآجل حسب العميل</div><div class="rows">' + statements + '</div>' : '');
 };
-function creditShareText(s) {
-  const name = custName(s.customerId), settle = validInvoiceDueDate(invoiceCreditDueDate(s));
-  return 'أهلاً ' + name + '، تذكير بفاتورة ' + s.no + ' بتاريخ ' + fmtDate(s.date) + '. الباقي عليها ' + money(saleDue(s)) + (settle ? '، وميعاد السداد ' + fmtDate(settle) : '') + '. شكراً لتعاملكم مع ' + db.settings.biz + '.';
+function creditShareText(row) {
+  const s = row.doc, name = custName(s.customerId), settle = invoiceCreditDueDate(s);
+  const title = row.kind === 'invoice' ? 'فاتورة البيع' : 'المهمة';
+  return 'أهلاً ' + name + '، تذكير بخصوص ' + title + ' ' + s.no + ' بتاريخ ' + fmtDate(s.date) + '. المبلغ الباقي ' + money(row.due) + (settle ? '، وميعاد السداد ' + fmtDate(settle) : '') + '. شكراً لتعاملكم مع ' + db.settings.biz + '.';
 }
 function stampInvoiceDueDate(s, date) {
   s.dueDate = date;
@@ -3911,9 +3933,11 @@ document.addEventListener('click', async function (e) {
   if (a === 'contract-toggle') { const c = contractById(t.dataset.id); if (!c) return; c.active = !c.active; saveDB(); render(); return; }
   if (a === 'device-save') { if (saving) return; saving = true; try { saveDevice(); } finally { saving = false; } return; }
   if (a === 'credit-wa') {
-    const sale = saleByNo(t.dataset.no), cust = sale && custById(sale.customerId);
-    if (!sale || sale.void || sale.noTemp || saleDue(sale) <= 0 || !cust || !cust.phone) return;
-    shareText('تذكير بفواتير الآجل', creditShareText(sale), cust.phone); return;
+    const kind = t.dataset.kind === 'job' ? 'job' : 'invoice';
+    const doc = kind === 'job' ? jobByNo(t.dataset.no) : saleByNo(t.dataset.no);
+    const row = creditRow(doc, kind), cust = doc && custById(doc.customerId);
+    if (!row || doc.noTemp || !cust || !cust.phone) return;
+    shareText('تذكير بسداد الآجل', creditShareText(row), cust.phone); return;
   }
   if (a === 'share-sale') { const s2 = saleByNo(t.dataset.no); if (!s2) return; const c2 = custById(s2.customerId); shareText('فاتورة ' + s2.no, saleShareText(s2), c2 && c2.phone); return; }
   if (a === 'share-quote') { const q2 = quoteById(t.dataset.id); if (!q2) return; const c2 = custById(q2.customerId); shareText('عرض سعر ' + q2.no, quoteShareText(q2), c2 && c2.phone); return; }

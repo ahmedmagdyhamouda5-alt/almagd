@@ -1,5 +1,5 @@
-/* المجد جروب — offline shell (v7: per-file caching, network-first for the page) */
-const CACHE = 'almagd-v7';
+/* المجد جروب — offline shell (v8: per-file caching, network-first for the page) */
+const CACHE = 'almagd-v8';
 const ASSETS = ['./', './index.html', './manifest.json', './icons/icon-192.png', './icons/icon-512.png', './icons/icon-maskable-512.png'];
 
 self.addEventListener('install', (e) => {
