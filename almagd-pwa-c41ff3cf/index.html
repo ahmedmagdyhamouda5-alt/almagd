@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#0d5c63">
 <meta name="mobile-web-app-capable" content="yes">
-<meta name="almagd-build" content="v30-2026-12-17">
+<meta name="almagd-build" content="v31-2026-12-17">
 <title>المجد جروب - إدارة الشغل</title>
 <style>
 :root{
@@ -3317,6 +3317,14 @@ function takeSyncSnapshot(label) {
 function syncSnapshots() { return readStore(SNAPS_KEY, []); }
 function syncJournal() { return readStore(JOURNAL_KEY, []); }
 function writeSyncJournal(entry) { writeStore(JOURNAL_KEY, [entry, ...syncJournal()].slice(0, 5)); }
+const SYNC_LOG_KEY = 'almagd.synclog.v1';
+function syncLog() { return readStore(SYNC_LOG_KEY, []); }
+function syncLogAdd(entry) {
+  const e = Object.assign({ at: new Date().toISOString(), dir: '', coll: '', count: 0, ok: true, error: '' }, entry || {});
+  try { writeStore(SYNC_LOG_KEY, [e, ...syncLog()].slice(0, 20)); } catch (err) { }
+  return e;
+}
+function syncLogLast(dir) { return syncLog().find(e => !dir || e.dir === dir) || null; }
 function localLedgerCount() {
   let n = 0;
   SYNC_COLLECTIONS.forEach(k => { n += (db[k] || []).length; });
@@ -3401,7 +3409,8 @@ const SYNC = {
   async checkGen() {
     if (!this.net || typeof this.net.getDoc !== 'function') return { ok: true };
     let doc = null;
-    try { doc = await this.net.getDoc(this.pointerPath()); } catch (e) { return { ok: true }; }
+    try { doc = await this.net.getDoc(this.pointerPath()); }
+    catch (e) { syncLogAdd({ dir: 'gen', ok: false, error: 'قراءة مؤشر الجيل: ' + String(e.message || e) }); return { ok: true }; }
     const remote = doc && doc.data && doc.data.gen ? String(doc.data.gen) : '';
     let mine = dbGen();
     if (!remote) {
@@ -3506,9 +3515,11 @@ const SYNC = {
     const c = this.cfg();
     const plan = [];
     const dead = tombstoneIndex();
+    const failed = [];
     for (const coll of SYNC_COLLECTIONS) {
       let docs = [];
-      try { docs = await this.net.list(this.path(coll)); } catch (e) { this.lastError = String(e.message || e); continue; }
+      try { docs = await this.net.list(this.path(coll)); }
+      catch (e) { const msg = String(e.message || e); this.lastError = msg; failed.push(msg); continue; }
       docs.forEach(d => {
         const rec = d.data;
         if (!rec || !rec.id) return;
@@ -3526,7 +3537,8 @@ const SYNC = {
         if (differs && !staleActiveCopy && ((remoteDelete && ru >= lu) || ru > lu)) plan.push({ coll, rec, add: false });
       });
     }
-    if (!plan.length) return { pulled: 0, conflicts: 0, added: 0 };
+    if (failed.length) syncLogAdd({ dir: 'down', coll: 'كل الأنواع', count: 0, ok: false, error: failed[0] + (failed.length > 1 ? ' (فشل ' + failed.length + ' نوع)' : '') });
+    if (!plan.length) { if (!failed.length) syncLogAdd({ dir: 'down', coll: 'كل الأنواع', count: 0, ok: true }); return { pulled: 0, conflicts: 0, added: 0 }; }
     const snap = takeSyncSnapshot('قبل المزامنة');
     const added = plan.filter(p => p.add).length;
     plan.forEach(p => {
@@ -3534,6 +3546,8 @@ const SYNC = {
       const local = (db[p.coll] || []).find(x => x.id === p.rec.id);
       if (local) Object.assign(local, p.rec);
     });
+    const downCounts = countByColl(plan);
+    Object.keys(downCounts).forEach(coll => syncLogAdd({ dir: 'down', coll, count: downCounts[coll], ok: true }));
     plan.forEach(p => { this.hashOf[p.coll + '/' + p.rec.id] = JSON.stringify(p.rec, (k, v) => (k === 'updatedAt' ? undefined : v)); });
     applyTombstones();
     writeSyncJournal({ at: new Date().toISOString(), gen: dbGen(), pulled: plan.length, added, changed: plan.length - added, snap, colls: countByColl(plan), ids: plan.slice(0, 800).map(p => p.coll + '/' + p.rec.id) });
@@ -3542,28 +3556,42 @@ const SYNC = {
   },
 
   async pushDirty(staged) {
-    if (READONLY.on()) return 0;
+    if (READONLY.on()) { syncLogAdd({ dir: 'up', coll: 'كل الأنواع', count: 0, ok: false, error: 'الجهاز متظبّط للطباعة بس، فمفيش رفع' }); return 0; }
     const changed = staged || this.markChanges();
     let pushed = 0;
+    const perColl = {}, errs = {};
     for (const ch of changed) {
       const rec = (db[ch.coll] || []).find(x => x.id === ch.id);
       if (!rec) continue;
-      try { await this.net.put(this.path(ch.coll, rec.id), rec); pushed++; }
-      catch (e) { delete this.hashOf[ch.coll + "/" + ch.id]; this.lastError = String(e.message || e); }
+      try { await this.net.put(this.path(ch.coll, rec.id), rec); pushed++; perColl[ch.coll] = (perColl[ch.coll] || 0) + 1; }
+      catch (e) { delete this.hashOf[ch.coll + "/" + ch.id]; this.lastError = String(e.message || e); errs[ch.coll] = String(e.message || e); }
     }
+    Object.keys(perColl).forEach(coll => syncLogAdd({ dir: 'up', coll, count: perColl[coll], ok: true }));
+    Object.keys(errs).forEach(coll => syncLogAdd({ dir: 'up', coll, count: 0, ok: false, error: errs[coll] }));
+    if (!changed.length) syncLogAdd({ dir: 'up', coll: 'كل الأنواع', count: 0, ok: true });
     return pushed;
   },
 
   async syncNow() {
     if (!this.ready() || this.busy) return { skipped: true };
     this.busy = true;
+    this.lastError = '';
     try {
+      if (!this.token && typeof AUTH !== 'undefined' && AUTH.user && AUTH.user.getIdToken) {
+        try { this.token = await AUTH.user.getIdToken(); } catch (e) { }
+      }
+      if (!this.token) {
+        this.lastError = 'مفيش تسجيل دخول للحساب على الجهاز ده. سجّل الدخول تاني.';
+        syncLogAdd({ dir: 'auth', ok: false, error: this.lastError });
+        return { error: this.lastError };
+      }
+      syncLogAdd({ dir: 'auth', ok: true, count: 0 });
       await this.connect();
       // stamp what this device changed before pulling, so its own unsynced edits win the merge
       const staged = this.markChanges();
       const g = await this.checkGen();
       if (!g.ok) {
-        if (g.foreign) { persistOnly(); return { foreign: g.foreign }; }
+        if (g.foreign) { syncLogAdd({ dir: 'gen', ok: false, error: 'الحساب على جيل تاني: ' + g.foreign }); persistOnly(); return { foreign: g.foreign }; }
         this.lastError = g.error || 'مشكلة في جيل البيانات';
         return { error: this.lastError };
       }
@@ -3572,7 +3600,7 @@ const SYNC = {
       this.lastPull = Date.now();
       db.settings.sync.lastSync = new Date().toISOString();
       persistOnly();
-      return { pushed, pulled };
+      return { pushed, pulled, error: this.lastError || '' };
     } catch (e) {
       this.lastError = String(e.message || e);
       return { error: this.lastError };
@@ -4571,6 +4599,34 @@ function cleanPlan() {
   return { date, ids: Array.from(ids), byColl };
 }
 
+
+function syncLogHTML() {
+  const list = syncLog();
+  const DIR = { up: 'رفع ↑', down: 'تنزيل ↓', gen: 'جيل البيانات', auth: 'تسجيل الدخول' };
+  const lastUp = syncLogLast('up');
+  const lastDown = syncLogLast('down');
+  const lastAuth = syncLogLast('auth');
+  const line = (label, e) => {
+    if (!e) return '<dt>' + label + '</dt><dd class="small muted">لسه</dd>';
+    const t = new Date(e.at);
+    const what = e.ok ? (e.count ? 'نجح — ' + fmt(e.count) + ' سجل' : 'نجح') : 'فشل';
+    return '<dt>' + label + '</dt><dd class="small" style="color:' + (e.ok ? 'inherit' : 'var(--danger)') + '">' + what +
+      ' <span class="num">' + t.toTimeString().slice(0, 5) + '</span>' + (e.error ? '<div class="tiny" style="color:var(--danger)">' + esc(e.error) + '</div>' : '') + '</dd>';
+  };
+  const rows = list.map(e => {
+    const t = new Date(e.at);
+    return '<tr><td class="num">' + t.toTimeString().slice(0, 5) + '</td><td class="small">' + esc(DIR[e.dir] || e.dir) + '</td>' +
+      '<td class="small">' + esc(COLL_LABEL[e.coll] || e.coll || '—') + '</td>' +
+      '<td class="n num">' + (e.count ? fmt(e.count) : '—') + '</td>' +
+      '<td class="tiny" style="color:' + (e.ok ? 'var(--ok)' : 'var(--danger)') + '">' + (e.ok ? 'تمام' : esc(e.error || 'فشل')) + '</td></tr>';
+  }).join('');
+  return '<div class="section">سجل المزامنة</div>' +
+    '<div class="card tight"><div class="dl">' + line('آخر رفع', lastUp) + line('آخر تنزيل', lastDown) + line('تسجيل الدخول', lastAuth) + '</div>' +
+    '<div class="btnrow"><button class="btn btn-block" data-act="sync-now">زامن دلوقتي</button></div></div>' +
+    (list.length ? '<div class="card" style="padding:8px 10px"><table class="tbl"><thead><tr><th class="num">الوقت</th><th>الاتجاه</th><th>النوع</th><th class="n">عدد</th><th>النتيجة</th></tr></thead><tbody>' + rows + '</tbody></table></div>'
+      : '<div class="card tight"><div class="small muted">مفيش محاولات مزامنة مسجلة على الجهاز ده لسه.</div></div>');
+}
+
 ROUTES.lastsync = function () {
   const j = syncJournal();
   const snaps = syncSnapshots();
@@ -4595,6 +4651,7 @@ ROUTES.lastsync = function () {
     '<dt>آخر مزامنة</dt><dd class="num">' + (syncCfg().lastSync ? fmtDate(String(syncCfg().lastSync).slice(0, 10)) + ' — ' + new Date(syncCfg().lastSync).toTimeString().slice(0, 5) : 'لسه') + '</dd>' +
     '<dt>المزامنة</dt><dd>' + (syncCfg().enabled ? 'شغالة' : 'مقفولة') + '</dd>' +
     '</div>' + (SYNC.foreign ? '<div class="danger-box" style="margin-top:8px">الحساب على جيل مختلف، فالمزامنة واقفة. <button class="btn btn-sm" data-act="go" data-href="#/gen">شوف الاختيارات</button></div>' : '') + '</div>' +
+    syncLogHTML() +
     '<div class="section">اللي دخل من المزامنة</div>' + entries +
     '<div class="section">نسخ الجهاز</div>' + snapRows +
     '<div class="card tight"><div class="tiny muted">الرجوع بيرجّع بيانات الجهاز زي ما كانت قبل المزامنة. لو المزامنة شغالة، الشغل القديم ممكن يرجع تاني من السحابة — عشان كده الأضمن: اقفل المزامنة، ارجع، وبعدها ابدأ جيل جديد من «تنظيف بعد التصفير».</div></div>';
