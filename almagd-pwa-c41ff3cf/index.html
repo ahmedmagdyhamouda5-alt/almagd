@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#0d5c63">
 <meta name="mobile-web-app-capable" content="yes">
-<meta name="almagd-build" content="v29-2026-12-17">
+<meta name="almagd-build" content="v30-2026-12-17">
 <title>المجد جروب - إدارة الشغل</title>
 <style>
 :root{
@@ -272,7 +272,7 @@ const BLANK = {
     sync: { enabled: false, decided: false, uid: '', email: '', projectId: '', apiKey: '', authDomain: '', lastSync: '' }
   },
   counters: { invoice: 0, job: 0, customer: 0, purchase: 0, intake: 0, quote: 0, contract: 0, stocktake: 0 },
-  items: [], supplies: [], customers: [], sales: [], payments: [],
+  items: [], supplies: [], customers: [], sales: [], payments: [], tombstones: [],
   returns: [], jobs: [], faults: [], expenses: [], appointments: [], warranties: [], purchases: [], intakes: [], quotes: [], contracts: [], devices: []
 };
 let db = null;
@@ -286,7 +286,7 @@ function loadDB() {
     db = Object.assign(JSON.parse(JSON.stringify(BLANK)), parsed);
     db.settings = Object.assign({}, BLANK.settings, parsed.settings || {});
     db.counters = Object.assign({}, BLANK.counters, parsed.counters || {});
-    ['items','supplies','customers','sales','payments','returns','jobs','faults','expenses','appointments','warranties','purchases','intakes','quotes','contracts','devices','stocktakes'].forEach(k => {
+    ['items','supplies','customers','sales','payments','returns','jobs','faults','expenses','appointments','warranties','purchases','intakes','quotes','contracts','devices','stocktakes','tombstones'].forEach(k => {
       if (!Array.isArray(db[k])) db[k] = [];
     });
   } catch (e) {
@@ -1074,7 +1074,8 @@ ROUTES.item = function (r) {
     '<dt>الحد الأدنى</dt><dd class="num">' + fmt(it.min) + '</dd>' +
     '</div><div class="tiny muted" style="margin-top:8px">الرصيد = افتتاحي + توريد + مرتجع سليم − مبيعات − صرف مهام</div></div>' +
     '<div class="btnrow"><button class="btn btn-primary" data-act="go" data-href="#/supply?item=' + it.id + '"> توريد</button>' +
-    '<button class="btn" data-act="go" data-href="#/item/' + it.id + '/edit"> تعديل</button></div>' +
+    '<button class="btn" data-act="go" data-href="#/item/' + it.id + '/edit"> تعديل</button>' +
+    '<button class="btn btn-danger" data-act="del-rec" data-coll="items" data-id="' + esc(it.id) + '">حذف</button></div>' +
     '<div class="section">الحركة</div>' +
     (moves.length ? '<div class="card" style="padding:8px 10px"><table class="tbl"><thead><tr><th class="num">التاريخ</th><th>الحركة</th><th class="n">كمية</th></tr></thead><tbody>' +
       moves.map(m => '<tr><td class="num">' + fmtDate(m.d) + '</td><td class="small">' + esc(m.t) + (m.supplyId ? '<div class="btnrow" style="margin:4px 0"><button class="btn btn-sm" data-act="supply-edit" data-id="' + esc(m.supplyId) + '">تعديل</button><button class="btn btn-sm btn-danger" data-act="supply-delete" data-id="' + esc(m.supplyId) + '">حذف</button></div>' : '') + '</td><td class="n" style="color:' + (m.q < 0 ? 'var(--danger)' : 'var(--ok)') + '">' + fmt(m.q) + '</td></tr>').join('') +
@@ -1579,7 +1580,8 @@ ROUTES.fault = function (r) {
     '<div class="section">الحل</div><div style="white-space:pre-wrap">' + esc(f.solution || '—') + '</div>' +
     (f.note ? '<div class="section">ملاحظات</div><div class="small">' + esc(f.note) + '</div>' : '') +
     '</div>' +
-    '<div class="btnrow"><button class="btn" data-act="go" data-href="#/fault/' + f.id + '/edit"> تعديل</button></div>';
+    '<div class="btnrow"><button class="btn" data-act="go" data-href="#/fault/' + f.id + '/edit"> تعديل</button>' +
+    '<button class="btn btn-danger" data-act="del-rec" data-coll="faults" data-id="' + esc(f.id) + '">حذف</button></div>';
 };
 function faultForm(f) {
   const isNew = !f;
@@ -1623,7 +1625,8 @@ ROUTES.customer = function (r) {
     (c.note ? '<div class="card tight small">' + esc(c.note) + '</div>' : '') +
     '<div class="btnrow"><button class="btn" data-act="go" data-href="#/customer/' + c.id + '/edit"> تعديل البيانات</button>' +
     '<button class="btn" data-act="go" data-href="#/sell"> فاتورة</button>' +
-    '<button class="btn" data-act="go" data-href="#/maint/customer/' + c.id + '">سجل صيانة</button></div>' +
+    '<button class="btn" data-act="go" data-href="#/maint/customer/' + c.id + '">سجل صيانة</button>' +
+    '<button class="btn btn-danger" data-act="del-rec" data-coll="customers" data-id="' + esc(c.id) + '">حذف</button></div>' +
     '<div class="section">الأجهزة</div>' +
     (devicesOf(c.id).length ? '<div class="rows">' + devicesOf(c.id).map(dv => '<button class="row-item" data-act="go" data-href="#/device/' + dv.id + '"><div class="grow"><div class="name">' + esc(dv.device || 'جهاز') + '</div><div class="meta">' + (dv.model && dv.model !== dv.device ? esc(dv.model) + ' • ' : '') + (dv.serial ? 'سيريال <span class="num">' + esc(dv.serial) + '</span>' : '') + '</div></div><span class="chev">‹</span></button>').join('') + '</div>'
       : '<div class="small muted">مفيش أجهزة مسجلة</div>') +
@@ -1678,7 +1681,8 @@ ROUTES.expenses = function () {
   const list = db.expenses.slice().sort((a, b) => String(b.date).localeCompare(String(a.date)));
   const rows = list.slice(0, 60).map(e => '<div class="row-item" style="cursor:default"><div class="grow"><div class="name">' + esc(e.desc || e.type) + '</div>' +
     '<div class="meta"><span class="num">' + fmtDate(e.date) + '</span> • ' + esc(e.type) + (e.method ? ' • ' + esc(e.method) : '') + '</div></div>' +
-    '<div class="end"><div class="big num" style="color:var(--danger)">' + money(e.amount) + '</div></div></div>').join('');
+    '<div class="end"><div class="big num" style="color:var(--danger)">' + money(e.amount) + '</div>' +
+    '<div><button class="btn btn-sm btn-danger" data-act="del-rec" data-coll="expenses" data-id="' + esc(e.id) + '">حذف</button></div></div></div>').join('');
   const m = monthKey(todayISO());
   const monthTotal = list.filter(e => monthKey(e.date) === m).reduce((a, e) => a + num(e.amount), 0);
   return head('المصاريف', 'مصاريف الشهر <b class="num">' + money(monthTotal) + '</b>') +
@@ -1823,7 +1827,7 @@ function exportBackup() {
 /* ============ SETTINGS ============ */
 /* ============ RESET DATA ============ */
 const RESET = { name: '', ready: false, full: false };
-const RESET_COLLS = ['items', 'supplies', 'customers', 'devices', 'sales', 'payments', 'returns', 'jobs', 'expenses', 'appointments', 'warranties', 'intakes', 'quotes', 'purchases', 'contracts', 'stocktakes'];
+const RESET_COLLS = ['items', 'supplies', 'customers', 'devices', 'sales', 'payments', 'returns', 'jobs', 'expenses', 'appointments', 'warranties', 'intakes', 'quotes', 'purchases', 'contracts', 'stocktakes', 'tombstones'];
 function resetCounts() {
   const c = db.counters || {};
   return [['أصناف', 'items'], ['عملاء', 'customers'], ['أجهزة', 'devices'], ['مهام', 'jobs'], ['فواتير', 'sales'], ['مدفوعات', 'payments'], ['عروض أسعار', 'quotes'], ['مشتريات', 'purchases'], ['مرتجعات', 'returns'], ['مصاريف', 'expenses']]
@@ -1906,6 +1910,7 @@ ROUTES.settings = function () {
     moneySettingsHTML() + lockSettingsHTML() + '<div class="card tight"><h3>تصفير البيانات</h3><div class="small muted">يمسح الشغل كله ويبدأ من جديد، ويسيب الإعدادات والقفل. بينزّل نسخة احتياطية الأول، وبيبدأ جيل بيانات جديد في الحساب فالشغل القديم مش بيرجع.</div><div class="btnrow"><button type="button" class="btn btn-danger btn-block" data-act="go" data-href="#/reset">تصفير البيانات</button></div>' +
     '<div class="btnrow"><button type="button" class="btn btn-block" data-act="go" data-href="#/cleanup">تنظيف بعد التصفير (تشيل القديم وتسيب الجديد)</button></div></div>' +
     '<div class="card tight"><h3>المزامنة والرجوع</h3><div class="small muted">لو حصلت مزامنة جابت شغل مش عايزه، تقدر تشوف اللي دخل وترجع زي قبلها.</div><div class="btnrow"><button type="button" class="btn btn-block" data-act="go" data-href="#/lastsync">آخر مزامنة والرجوع</button></div>' +
+    '<div class="btnrow"><button type="button" class="btn btn-block" data-act="go" data-href="#/trash">المحذوف (ترجّع أي حاجة اتمسحت)</button></div>' +
     '<div class="btnrow"><button type="button" class="btn btn-block" data-act="print-only">' + (db.settings.printOnly ? 'الجهاز ده للطباعة بس ✓ (اضغط للفك)' : 'خلّي الجهاز ده للطباعة بس') + '</button></div>' +
     '<div class="tiny muted" style="margin-top:6px">' + (db.settings.printOnly ? 'الجهاز ده مش بيرفع أي حاجة للحساب. عدّل من التليفون.' : 'مناسب للكمبيوتر: يقرأ ويطبع بس، ومش بيرفع أي تعديل للحساب.') + '</div></div>' + '<div class="card"><h3>عن البرنامج</h3><div class="small muted">نسخة أولى للتجربة — المجد جروب للحلول المكتبية. البيانات على الجهاز ده. الأرقام في كل الشاشات بالإنجليزي.</div></div>';
 };
@@ -2180,7 +2185,8 @@ ROUTES.appt = function (r) {
     '</div>' +
     '<div class="tiny muted" style="margin-top:8px">ملف التقويم فيه تذكير قبل الموعد بيوم وقبل الموعد بساعة. افتحه في تقويم تليفونك واتأكد إن تنبيهات التقويم شغالة.</div>' +
     (a.status === 'قادم' ? '<div class="btnrow"><button class="btn btn-danger btn-block" data-act="appt-cancel" data-id="' + a.id + '">إلغاء الموعد</button></div>' : '') +
-    (a.status !== 'قادم' ? '<div class="btnrow"><button class="btn btn-block" data-act="appt-reopen" data-id="' + a.id + '">رجّعه للجاي</button></div>' : '');
+    (a.status !== 'قادم' ? '<div class="btnrow"><button class="btn btn-block" data-act="appt-reopen" data-id="' + a.id + '">رجّعه للجاي</button></div>' : '') +
+    '<div class="btnrow"><button class="btn btn-danger btn-block" data-act="del-rec" data-coll="appointments" data-id="' + a.id + '">حذف الموعد</button></div>';
 };
 
 function apptForm(a) {
@@ -2874,7 +2880,8 @@ ROUTES.device = function (r) {
     '<div class="section">المهام على الجهاز</div>' + (jobRows ? '<div class="rows">' + jobRows + '</div>' : '<div class="small muted">مفيش مهام مرتبطة بالجهاز ده</div>') +
     '<div class="section">إيصالات الاستلام</div>' + (inRows ? '<div class="rows">' + inRows + '</div>' : '<div class="small muted">مفيش</div>') +
     '<div class="section">الضمان</div>' + (wRows ? '<div class="rows">' + wRows + '</div>' : '<div class="small muted">مفيش ضمان مسجل</div>') +
-    '<div class="btnrow"><button class="btn" data-act="go" data-href="#/device/' + d.id + '/edit">تعديل</button><button class="btn" data-act="go" data-href="#/maint/device/' + d.id + '">سجل صيانة</button></div>';
+    '<div class="btnrow"><button class="btn" data-act="go" data-href="#/device/' + d.id + '/edit">تعديل</button><button class="btn" data-act="go" data-href="#/maint/device/' + d.id + '">سجل صيانة</button>' +
+    '<button class="btn btn-danger" data-act="del-rec" data-coll="devices" data-id="' + esc(d.id) + '">حذف</button></div>';
 };
 function deviceFormHTML() {
   const d = draft;
@@ -3280,7 +3287,7 @@ function printDocHTML(html) {
 /* ============ SYNC (optional, off by default) ============ */
 /* Nothing here runs unless db.settings.sync.enabled is true and a token exists.
    Without it the app is exactly the local app it has always been. */
-const SYNC_COLLECTIONS = ['items', 'supplies', 'customers', 'sales', 'payments', 'returns', 'jobs', 'faults', 'expenses', 'appointments', 'warranties', 'purchases', 'intakes', 'quotes', 'contracts', 'devices', 'stocktakes'];
+const SYNC_COLLECTIONS = ['tombstones', 'items', 'supplies', 'customers', 'sales', 'payments', 'returns', 'jobs', 'faults', 'expenses', 'appointments', 'warranties', 'purchases', 'intakes', 'quotes', 'contracts', 'devices', 'stocktakes'];
 
 /* ---- data generations: the account keeps one ledger per generation ----
    A reset starts a new generation, so an older generation can never be merged back in. */
@@ -3314,6 +3321,53 @@ function localLedgerCount() {
   let n = 0;
   SYNC_COLLECTIONS.forEach(k => { n += (db[k] || []).length; });
   return n;
+}
+function tombstoneId(coll, id) { return coll + ':' + id; }
+function tombstoneFor(coll, id) { return (db.tombstones || []).find(t => t.coll === coll && t.recId === id) || null; }
+function activeTombstones() { return (db.tombstones || []).filter(t => t && t.coll && t.recId && !t.undoneAt); }
+function tombstoneIndex() {
+  const map = {};
+  activeTombstones().forEach(t => { const k = t.coll + '/' + t.recId; const at = Date.parse(t.at || 0) || 0; if (!map[k] || at > map[k]) map[k] = at; });
+  return map;
+}
+/* remove locally anything an active tombstone covers, unless it was edited after the delete */
+function applyTombstones() {
+  let removed = 0;
+  activeTombstones().forEach(t => {
+    const arr = db[t.coll];
+    if (!Array.isArray(arr)) return;
+    const i = arr.findIndex(x => x.id === t.recId);
+    if (i < 0) return;
+    // a delete wins over any copy that turns up later; only «رجّع» brings the record back
+    arr.splice(i, 1); removed++;
+  });
+  // an undone delete puts its record back on every device
+  (db.tombstones || []).filter(t => t && t.undoneAt && t.payload).forEach(t => {
+    const arr = db[t.coll];
+    if (!Array.isArray(arr)) return;
+    if (!arr.some(x => x.id === t.recId)) { arr.push(Object.assign({}, t.payload, { updatedAt: t.undoneAt })); removed--; }
+  });
+  return removed;
+}
+function deleteRecord(coll, id) {
+  const arr = db[coll] || [];
+  const rec = arr.find(x => x.id === id);
+  if (!rec) return null;
+  db[coll] = arr.filter(x => x.id !== id);
+  db.tombstones = (db.tombstones || []).filter(t => !(t.coll === coll && t.recId === id));
+  const t = { id: tombstoneId(coll, id), coll, recId: id, at: new Date().toISOString(), by: (db.settings.owner || ''), payload: JSON.parse(JSON.stringify(rec)) };
+  db.tombstones.push(t);
+  return t;
+}
+function restoreRecord(tombId) {
+  const t = (db.tombstones || []).find(x => x.id === tombId);
+  if (!t || t.undoneAt) return false;
+  const rec = Object.assign({}, t.payload || {}, { updatedAt: new Date().toISOString() });
+  db[t.coll] = db[t.coll] || [];
+  const i = db[t.coll].findIndex(x => x.id === t.recId);
+  if (i >= 0) db[t.coll][i] = rec; else db[t.coll].push(rec);
+  t.undoneAt = new Date().toISOString();
+  return true;
 }
 function countByColl(plan) { const out = {}; plan.forEach(p => { out[p.coll] = (out[p.coll] || 0) + 1; }); return out; }
 function recountCounters() {
@@ -3451,6 +3505,7 @@ const SYNC = {
   async pullAll() {
     const c = this.cfg();
     const plan = [];
+    const dead = tombstoneIndex();
     for (const coll of SYNC_COLLECTIONS) {
       let docs = [];
       try { docs = await this.net.list(this.path(coll)); } catch (e) { this.lastError = String(e.message || e); continue; }
@@ -3458,6 +3513,8 @@ const SYNC = {
         const rec = d.data;
         if (!rec || !rec.id) return;
         const local = (db[coll] || []).find(x => x.id === rec.id);
+        const deadAt = dead[coll + '/' + rec.id];
+        if (deadAt && deadAt >= (Date.parse(rec.updatedAt || 0) || 0)) return; // deleted on another device
         if (!local) { plan.push({ coll, rec, add: true }); return; }
         const lu = Date.parse(local.updatedAt || 0) || 0;
         const ru = Date.parse(rec.updatedAt || 0) || 0;
@@ -3477,6 +3534,8 @@ const SYNC = {
       const local = (db[p.coll] || []).find(x => x.id === p.rec.id);
       if (local) Object.assign(local, p.rec);
     });
+    plan.forEach(p => { this.hashOf[p.coll + '/' + p.rec.id] = JSON.stringify(p.rec, (k, v) => (k === 'updatedAt' ? undefined : v)); });
+    applyTombstones();
     writeSyncJournal({ at: new Date().toISOString(), gen: dbGen(), pulled: plan.length, added, changed: plan.length - added, snap, colls: countByColl(plan), ids: plan.slice(0, 800).map(p => p.coll + '/' + p.rec.id) });
     persistOnly();
     return { pulled: plan.length, conflicts: plan.length - added, added };
@@ -4717,6 +4776,89 @@ document.addEventListener('change', function (e) {
   };
   reader.readAsText(file);
 });
+/* ============ DELETES THAT TRAVEL (tombstones) ============ */
+/* A delete is a record too: it lives in db.tombstones, syncs like any other record,
+   removes its target on every device, and can be undone from #/trash. */
+const DEL_LABEL = { items: 'الصنف', customers: 'العميل', devices: 'الجهاز', faults: 'العطل', expenses: 'المصروف', appointments: 'الموعد' };
+function deleteBlockReason(coll, id) {
+  if (coll === 'items') {
+    if (typeof itemHasMovements === 'function' && itemHasMovements(id)) return 'الصنف عليه حركة مخزون مسجلة. امسح الحركة الأول أو سيبه زي ما هو.';
+    if (db.sales.some(s => (s.lines || []).some(l => l.itemId === id))) return 'الصنف مستخدم في فاتورة بيع.';
+    if (db.jobs.some(j => (j.parts || []).some(l => l.itemId === id))) return 'الصنف مستخدم في مهمة.';
+    if ((db.purchases || []).some(p => (p.lines || []).some(l => l.itemId === id))) return 'الصنف مستخدم في مشتريات.';
+    if ((db.quotes || []).some(q => (q.lines || []).some(l => l.itemId === id))) return 'الصنف مستخدم في عرض سعر.';
+    return '';
+  }
+  if (coll === 'customers') {
+    if (db.sales.some(s => s.customerId === id)) return 'العميل عليه فواتير.';
+    if (db.jobs.some(j => j.customerId === id)) return 'العميل عليه مهام.';
+    if ((db.devices || []).some(d => d.customerId === id)) return 'العميل عليه أجهزة مسجلة. امسح الأجهزة الأول.';
+    if ((db.quotes || []).some(q => q.customerId === id)) return 'العميل عليه عروض أسعار.';
+    if ((db.contracts || []).some(c => c.customerId === id)) return 'العميل عليه عقود.';
+    if ((db.appointments || []).some(a => a.customerId === id)) return 'العميل عليه مواعيد.';
+    return '';
+  }
+  if (coll === 'devices') {
+    if (db.jobs.some(j => j.deviceId === id || (j.extras || []).some(e => e.deviceId === id))) return 'الجهاز عليه مهام مسجلة.';
+    if ((db.warranties || []).some(w => w.deviceId === id)) return 'الجهاز عليه ضمان مسجل.';
+    if ((db.intakes || []).some(x => x.deviceId === id)) return 'الجهاز عليه إيصال استلام.';
+    return '';
+  }
+  if (coll === 'appointments') {
+    const a = (db.appointments || []).find(x => x.id === id);
+    if (a && a.jobNo && typeof jobByNo === 'function' && jobByNo(a.jobNo)) return 'الموعد مربوط بمهمة. استخدم «إلغاء الموعد» بدل المسح.';
+    return '';
+  }
+  return '';
+}
+function recordLabelFor(coll, id) {
+  const rec = (db[coll] || []).find(x => x.id === id);
+  if (!rec) return '';
+  return rec.name || rec.no || rec.desc || rec.device || rec.model || rec.title || '';
+}
+
+ROUTES.trash = function () {
+  const list = (db.tombstones || []).slice().sort((a, b) => String(b.at).localeCompare(String(a.at)));
+  const live = list.filter(t => !t.undoneAt);
+  const rows = list.slice(0, 100).map(t => {
+    const name = (t.payload && (t.payload.name || t.payload.no || t.payload.desc || t.payload.device || t.payload.model)) || t.recId;
+    return '<div class="row-item" style="cursor:default"><div class="grow">' +
+      '<div class="name">' + esc(name) + (t.undoneAt ? ' <span class="chip chip-ok">رجع</span>' : '') + '</div>' +
+      '<div class="meta">' + esc(COLL_LABEL[t.coll] || t.coll) + ' • <span class="num">' + fmtDate(String(t.at).slice(0, 10)) + '</span>' + (t.by ? ' • ' + esc(t.by) : '') + '</div></div>' +
+      '<div class="end">' + (t.undoneAt ? '' : '<button class="btn btn-sm" data-act="trash-restore" data-id="' + esc(t.id) + '">رجّع</button>') + '</div></div>';
+  }).join('');
+  return head('المحذوف', '<span class="num">' + fmt(live.length) + '</span> محذوف') +
+    '<div class="card tight"><div class="small muted">أي حذف بيتسجل هنا وبينزل على الأجهزة التانية، ومش بيرجع لوحده. لو حذفت حاجة بالغلط، اضغط «رجّع» وهيترجع على كل الأجهزة.</div></div>' +
+    (list.length ? '<div class="rows" style="margin-top:10px">' + rows + '</div>' : emptyBox('مفيش حاجة محذوفة', ''));
+};
+
+/* ---- delete / restore actions ---- */
+document.addEventListener('click', function (e) {
+  const t = e.target.closest('[data-act]');
+  if (!t || LOCK.locked()) return;
+  const a = t.dataset.act;
+  if (a === 'del-rec') {
+    const coll = t.dataset.coll, id = t.dataset.id;
+    const why = deleteBlockReason(coll, id);
+    if (why) return toast(why, true);
+    const label = recordLabelFor(coll, id);
+    const extra = coll === 'expenses' ? '\nالمبلغ: ' + money((db.expenses.find(x => x.id === id) || {}).amount || 0) + ' — هيتشال من حساب المصاريف.' : '';
+    if (!confirm('حذف ' + (DEL_LABEL[coll] || 'السجل') + (label ? ' «' + label + '»' : '') + '؟\nهيتشال من كل الأجهزة، وتقدر ترجّعه من الإعدادات ← «المحذوف».' + extra)) return;
+    if (!deleteRecord(coll, id)) return toast('السجل مش موجود', true);
+    if (!saveDB()) return toast('الحذف ما اتحفظش', true);
+    toast('اتحذف. تقدر ترجّعه من «المحذوف»');
+    go(coll === 'expenses' ? '#/expenses' : (coll === 'items' ? '#/stock' : coll === 'customers' ? '#/customers' : coll === 'devices' ? '#/devices' : coll === 'faults' ? '#/faults' : '#/appts'));
+    return;
+  }
+  if (a === 'trash-restore') {
+    const id = t.dataset.id;
+    if (!restoreRecord(id)) return toast('مش قادر أرجّعه', true);
+    if (!saveDB()) return toast('الرجوع ما اتحفظش', true);
+    toast('رجعت على كل الأجهزة');
+    render();
+    return;
+  }
+}, true);
 /* ============ PRINT DOCUMENTS ============ */
 function docHead(title, sub) {
   const s = db.settings;
