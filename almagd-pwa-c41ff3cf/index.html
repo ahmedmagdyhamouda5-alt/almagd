@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#0d5c63">
 <meta name="mobile-web-app-capable" content="yes">
-<meta name="almagd-build" content="v16-2026-12-16">
+<meta name="almagd-build" content="v26-2026-12-17">
 <title>المجد جروب - إدارة الشغل</title>
 <style>
 :root{
@@ -372,7 +372,16 @@ function cents(v) { return Math.sign(v) * Math.round((Math.abs(v) + Number.EPSIL
 function cashRound(v) { return cents(v) / 100; }
 function lineSubtotal(doc) { return (doc.lines || []).reduce((a, l) => a + lineTotal(l), 0); }
 function jobPartsValue(j) { return (j.parts || []).reduce((a, p) => a + num(p.qty) * num(p.price), 0); }
-function jobSubtotal(j) { return num(j.labor) + jobPartsValue(j); }
+function machinePartsValue(m) { return (m.parts || []).reduce((a, p) => a + num(p.qty) * num(p.price), 0) + num(m.partsAmount); }
+function jobMachines(j) {
+  const out = [{ deviceId: j.deviceId || '', model: j.model || '', serial: j.serial || '', responsible: j.responsible || '', responsiblePhone: j.responsiblePhone || '', labor: num(j.labor), parts: j.parts || [], partsAmount: num(j.partsAmount), blackMeter: j.blackMeter, colorMeter: j.colorMeter }];
+  (j.moreMachines || j.extras || []).forEach(m => out.push({ deviceId: m.deviceId || '', model: m.model || '', serial: m.serial || '', responsible: m.responsible || '', responsiblePhone: m.responsiblePhone || '', labor: num(m.labor), parts: m.parts || [], partsAmount: num(m.partsAmount), blackMeter: m.blackMeter, colorMeter: m.colorMeter }));
+  return out;
+}
+function machinesLabor(j) { return jobMachines(j).reduce((a, m) => a + m.labor, 0); }
+function machinesParts(j) { return jobMachines(j).reduce((a, m) => a + machinePartsValue(m), 0); }
+function jobIsMulti(j) { return (j.moreMachines || j.extras || []).length > 0 || num(j.partsAmount) > 0; }
+function jobSubtotal(j) { return machinesLabor(j) + machinesParts(j); }
 function discountCalc(doc, subtotal) {
   const mode = (doc.discount ? doc.discount.mode : doc.discountMode) === 'percent' ? 'percent' : 'amount';
   const raw = doc.discount ? doc.discount.value : doc.discountValue;
@@ -426,12 +435,23 @@ function updateDraftDiscount() {
 }
 function badDiscountLine(l) { return num(l.price) < 0 || num(l.disc) < 0 || lineTotal(l) < -0.000001; }
 function paymentsFor(ref) {
-  return db.payments.filter(p => String(p.ref).toUpperCase() === String(ref).toUpperCase())
+  return db.payments.filter(p => !p.void && String(p.ref).toUpperCase() === String(ref).toUpperCase())
     .reduce((a, p) => a + num(p.amount), 0);
+}
+function paymentById(id) { return db.payments.find(p => p.id === id) || null; }
+function activePayments() { return db.payments.filter(p => !p.void); }
+function isDuplicatePayment(list, ref, amount, date) {
+  const key = String(ref || '').toUpperCase();
+  return (list || []).some(p => !p.void && String(p.ref || '').toUpperCase() === key && num(p.amount) === num(amount) && String(p.date) === String(date));
+}
+function confirmDuplicatePayment(amount, ref) {
+  return confirm('فيه دفعة ' + money(amount) + ' على ' + (ref || 'بدون مرجع') + ' مسجلة في نفس اليوم.\nلو دي نفس الدفعة اتسجلت مرتين، اضغط إلغاء.\nلو دي دفعة جديدة فعلًا بنفس المبلغ، اضغط موافق.');
 }
 function salePaid(s) { return paymentsFor(s.no); }
 function jobPaid(j) { return paymentsFor(j.no); }
 function jobDue(j) { return cashRound(jobTotal(j) - jobPaid(j)); }
+function jobTransport(j) { return num(j.transport); }
+function jobNet(j) { return cashRound(jobTotal(j) - jobTransport(j)); }
 function activeSales() { return db.sales.filter(s => !s.void); }
 function activeJobs() { return db.jobs.filter(j => !j.void); }
 function customerDue(cid) {
@@ -452,7 +472,7 @@ function itemHasMovements(itemId) {
   // History locks the opening balance even if a movement was later voided or offset.
   return activeSupplies().some(onItem) || db.returns.some(onItem) ||
     db.sales.some(contains('lines')) || db.purchases.some(contains('lines')) ||
-    db.jobs.some(contains('parts'));
+    db.jobs.some(j => contains('parts')(j) || (j.moreMachines || []).some(m => (m.parts || []).some(onItem)));
 }
 function stockOf(itemId) {
   const it = itemById(itemId);
@@ -462,7 +482,7 @@ function stockOf(itemId) {
   (db.purchases || []).forEach(p => { if (!p.void) (p.lines || []).forEach(l => { if (l.itemId === itemId) q += num(l.qty); }); });
   db.returns.forEach(r => { if (r.itemId === itemId && r.condition === 'سليم') q += num(r.qty); });
   db.sales.forEach(s => { if (!s.void) (s.lines || []).forEach(l => { if (l.itemId === itemId) q -= num(l.qty); }); });
-  db.jobs.forEach(j => { if (!j.void) (j.parts || []).forEach(p => { if (p.itemId === itemId) q -= num(p.qty); }); });
+  db.jobs.forEach(j => { if (!j.void) { (j.parts || []).forEach(p => { if (p.itemId === itemId) q -= num(p.qty); }); (j.moreMachines || []).forEach(m => { (m.parts || []).forEach(p => { if (p.itemId === itemId) q -= num(p.qty); }); }); } });
   return Math.round(q * 1000) / 1000;
 }
 function stockParts(itemId) {
@@ -472,7 +492,7 @@ function stockParts(itemId) {
   (db.purchases || []).forEach(p => { if (!p.void) (p.lines || []).forEach(l => { if (l.itemId === itemId) bought += num(l.qty); }); });
   db.returns.forEach(r => { if (r.itemId === itemId && r.condition === 'سليم') ret += num(r.qty); });
   db.sales.forEach(s => { if (!s.void) (s.lines || []).forEach(l => { if (l.itemId === itemId) sold += num(l.qty); }); });
-  db.jobs.forEach(j => { if (!j.void) (j.parts || []).forEach(p => { if (p.itemId === itemId) used += num(p.qty); }); });
+  db.jobs.forEach(j => { if (!j.void) { (j.parts || []).forEach(p => { if (p.itemId === itemId) used += num(p.qty); }); (j.moreMachines || []).forEach(m => { (m.parts || []).forEach(p => { if (p.itemId === itemId) used += num(p.qty); }); }); } });
   return { opening: num(it.opening), supply, bought, sold, used, ret, balance: stockOf(itemId) };
 }
 function stockStatus(itemId) {
@@ -609,7 +629,7 @@ function render() {
   document.body.classList.toggle('app-locked', locked);
   if (locked) { P.textContent = ''; V.innerHTML = lockGateHTML(); window.scrollTo(0,0); return; }
   const r = parseHash();
-  if (r.seg !== 'home') clearHomeMoneyReveal();
+  if ((moneyRevealScope && moneyRevealScope !== r.seg) || (moneyAskScope && moneyAskScope !== r.seg)) clearHomeMoneyReveal();
   window.scrollTo(0, 0);
   setTab(r.seg);
   document.getElementById('btnback').style.display = (r.seg === 'home' || r.seg === 'print') ? 'none' : 'inline-grid';
@@ -653,7 +673,7 @@ function homeKpis() {
     if (r.date === t) salesToday -= num(r.value);
     if (monthKey(r.date) === m) salesMonth -= num(r.value);
   });
-  db.payments.forEach(p => { if (p.date === t) collectToday += num(p.amount); });
+  db.payments.forEach(p => { if (!p.void && p.date === t) collectToday += num(p.amount); });
   db.expenses.forEach(e => { if (monthKey(e.date) === m) expMonth += num(e.amount); });
   let due = 0;
   db.customers.forEach(c => { const d = customerDue(c.id); if (d > 0) due += d; });
@@ -664,38 +684,97 @@ function homeKpis() {
   return { salesToday, salesMonth, collectToday, due, stockValue, openJobs, low, expMonth };
 }
 const HOME_MONEY_REVEAL_MS = 120000;
-let homeMoneyUntil = 0;
-let homeMoneyTimer = null;
+const MONEY_VIEWS = ['home','reports','profit','month','jobs','invoices','quotes'];
+let homeMoneyUntil = 0, homeMoneyTimer = null, moneyRevealScope = '', moneyAskScope = '', moneyStatus = '', moneyCheckBusy = false;
+function moneyAlwaysVisible() { return !!(LOCK.rec && LOCK.rec.moneyAlwaysVisible === true && !LOCK.locked()); }
 function clearHomeMoneyReveal() {
   clearTimeout(homeMoneyTimer);
-  homeMoneyTimer = null;
-  homeMoneyUntil = 0;
+  homeMoneyTimer = null; homeMoneyUntil = 0; moneyRevealScope = ''; moneyAskScope = ''; moneyStatus = '';
+  if (P.dataset.privateReport === '1') { P.textContent = ''; delete P.dataset.privateReport; }
 }
-function homeMoneyIsVisible() { return db.settings.homeMoneyAlwaysVisible === true || Date.now() < homeMoneyUntil; }
+function homeMoneyIsVisible() {
+  const seg = parseHash().seg;
+  return !LOCK.locked() && (moneyAlwaysVisible() || (seg === moneyRevealScope && Date.now() < homeMoneyUntil));
+}
 function repaintHomeMoney(keepFocus = false) {
-  if (LOCK.locked() || parseHash().seg !== 'home') return;
+  const r = parseHash();
+  if (LOCK.locked() || !MONEY_VIEWS.includes(r.seg)) return;
   const y = window.scrollY;
-  V.innerHTML = ROUTES.home();
+  V.innerHTML = ROUTES[r.seg](r);
   window.scrollTo(0, y);
-  if (keepFocus) V.querySelector('[data-act="home-money-toggle"]')?.focus({preventScroll:true});
+  if (keepFocus) V.querySelector(moneyAskScope ? '[data-form="money-reveal"] input' : '[data-act="home-money-toggle"]')?.focus({preventScroll:true});
 }
 function toggleHomeMoney() {
-  if (parseHash().seg !== 'home' || db.settings.homeMoneyAlwaysVisible === true) return;
-  const reveal = !homeMoneyIsVisible();
+  const seg = parseHash().seg;
+  if (!MONEY_VIEWS.includes(seg) || moneyAlwaysVisible() || moneyCheckBusy) return;
+  if (!LOCK.rec) { go('#/settings?lock=1'); return; }
+  const close = homeMoneyIsVisible() || moneyAskScope === seg;
   clearHomeMoneyReveal();
-  if (reveal) {
-    homeMoneyUntil = Date.now() + HOME_MONEY_REVEAL_MS;
-    homeMoneyTimer = setTimeout(() => { clearHomeMoneyReveal(); repaintHomeMoney(); }, HOME_MONEY_REVEAL_MS);
-  }
+  if (!close) moneyAskScope = seg;
   repaintHomeMoney(true);
 }
-function homeMoneyHTML(amount, visible) {
-  return '<span data-home-money>' + (visible ? money(amount) : '<span aria-label="المبلغ مخفي">•••</span>') + '</span>';
+async function submitMoneyPrivacy(form) {
+  if (LOCK.locked() || moneyCheckBusy) return;
+  const reveal = form.dataset.form === 'money-reveal';
+  const seg = parseHash().seg;
+  const setting = form.dataset.form === 'money-prefs' && seg === 'settings';
+  if ((!reveal && !setting) || (reveal && moneyAskScope !== seg)) return;
+  if (!LOCK.rec) { go('#/settings?lock=1'); return; }
+  const fd = new FormData(form);
+  const wantsAlways = fd.get('moneyPreference') === 'visible';
+  moneyCheckBusy = true;
+  form.querySelectorAll('button,input,select').forEach(n=>n.disabled=true);
+  let status = '';
+  try {
+    const needsCheck = reveal || (wantsAlways && !moneyAlwaysVisible());
+    if (needsCheck && !(await LOCK.verify(String(fd.get('money-user') || ''), String(fd.get('money-pass') || '')))) status = LOCK.remaining() ? LOCK.delayText() : LOCK_GENERIC;
+    else if (seg === parseHash().seg && !LOCK.locked()) {
+      if (reveal && moneyAskScope === seg) {
+        clearHomeMoneyReveal(); moneyRevealScope = seg; homeMoneyUntil = Date.now() + HOME_MONEY_REVEAL_MS;
+        homeMoneyTimer = setTimeout(() => { clearHomeMoneyReveal(); repaintHomeMoney(); }, HOME_MONEY_REVEAL_MS);
+      } else if (setting) {
+        LOCK.write({...LOCK.rec, moneyAlwaysVisible:wantsAlways});
+        status = 'اتحفظ اختيار خصوصية المبالغ على الجهاز ده.';
+      }
+    }
+  } catch (e) { status = 'ما قدرناش نأكد القفل. جرب تاني.'; }
+  finally {
+    moneyCheckBusy = false;
+    if (seg === parseHash().seg && !LOCK.locked()) {
+      moneyStatus = status;
+      if (setting) render(); else repaintHomeMoney(true);
+    }
+  }
 }
+function maskedMoneyHTML(text, visible, attr = 'data-report-money') {
+  return '<span ' + attr + '>' + (visible ? esc(text) : '<span aria-label="المبلغ مخفي">•••</span>') + '</span>';
+}
+function homeMoneyHTML(amount, visible) { return maskedMoneyHTML(money(amount), visible, 'data-home-money'); }
+function reportMoneyHTML(value, bare = false) { return maskedMoneyHTML(bare ? fmt(value) : money(value), homeMoneyIsVisible()); }
 function homeMoneyButton(visible) {
-  if (db.settings.homeMoneyAlwaysVisible === true) return '';
+  if (moneyAlwaysVisible()) return '';
   return '<button class="btn btn-sm" type="button" data-act="home-money-toggle" aria-pressed="' + visible + '">' +
     '<svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6S2 12 2 12Z"/><circle cx="12" cy="12" r="2.5"/>' + (visible ? '<path d="m3 3 18 18"/>' : '') + '</svg> ' + (visible ? 'إخفاء المبالغ' : 'إظهار المبالغ دقيقتين') + '</button>';
+}
+function moneyRevealForm() {
+  if (moneyAskScope !== parseHash().seg || !LOCK.rec) return '';
+  return '<form class="card tight" data-form="money-reveal"><h3>أكد قفل التطبيق لإظهار المبالغ</h3>' +
+    (moneyStatus ? '<div class="info-box" role="status">' + esc(moneyStatus) + '</div>' : '') +
+    lockInput('money-user','اسم المستخدم',false,'username') + lockInput('money-pass','كلمة المرور',true,'current-password') +
+    '<button class="btn btn-primary btn-block" type="submit">إظهار لمدة دقيقتين</button></form>';
+}
+function reportMoneyControls() {
+  return '<div class="btnrow">' + homeMoneyButton(homeMoneyIsVisible()) + '</div>' + moneyRevealForm();
+}
+function moneySettingsHTML() {
+  const status = moneyStatus ? '<div class="info-box" role="status">' + esc(moneyStatus) + '</div>' : '';
+  const always = moneyAlwaysVisible();
+  if (!LOCK.rec) return '<div class="card tight"><h3>المبالغ على الرئيسية والتقارير والقوائم</h3><div class="small muted">المبالغ مخفية. فعّل قفل التطبيق تحت عشان تقدر تظهرها باسم المستخدم وكلمة المرور.</div></div>';
+  return '<form class="card tight" data-form="money-prefs"><h3>المبالغ على الرئيسية والتقارير والقوائم</h3>' + status +
+    '<div class="field"><label for="moneyPreference">خصوصية المبالغ</label><select id="moneyPreference" name="moneyPreference"><option value="masked"' + (!always ? ' selected' : '') + '>مخفية افتراضيًا</option><option value="visible"' + (always ? ' selected' : '') + '>ظاهرة دايمًا</option></select></div>' +
+    '<div class="small muted">اختيار ظاهرة دايمًا محتاج تأكيد القفل أول مرة. الفواتير والعروض والمهام مش بتتغير.</div>' +
+    '<div data-money-pref-credentials hidden>' + lockInput('money-user','اسم المستخدم',false,'username').replace(' required',' disabled') + lockInput('money-pass','كلمة المرور',true,'current-password').replace(' required',' disabled') + '</div>' +
+    '<button type="submit" class="btn btn-primary btn-block">احفظ خصوصية المبالغ</button></form>';
 }
 var ROUTES = {};
 ROUTES.home = function () {
@@ -722,7 +801,7 @@ ROUTES.home = function () {
   const warrantyWarn = wc.soon ? '<div class="note-box">' + wc.soon + ' ضمان قرب يخلص. راجعه من «سجل الضمان».</div>' : '';
   return head('الرئيسية', 'النهارده <span class="num">' + today + '</span>') +
     homeAttentionHTML(k.low.length) + start + warrantyWarn +
-    '<div class="btnrow" style="justify-content:space-between;align-items:center"><h2>ملخص الشغل</h2>' + homeMoneyButton(visible) + '</div>' +
+    '<div class="btnrow" style="justify-content:space-between;align-items:center"><h2>ملخص الشغل</h2>' + homeMoneyButton(visible) + '</div>' + moneyRevealForm() +
     '<div class="kpi-grid">' +
     kpi('مبيعات اليوم', amount(k.salesToday)) +
     kpi('مبيعات الشهر', amount(k.salesMonth)) +
@@ -862,7 +941,7 @@ async function saveSale() {
   if (nn.temp) sale.noTemp = true;
   db.sales.push(sale);
   const paid = cashRound(num(d.paid));
-  if (paid) {
+  if (paid && (!isDuplicatePayment(db.payments, no, paid, sale.date) || confirmDuplicatePayment(paid, no))) {
     db.payments.push({ id: uid(), date: sale.date, type: 'فاتورة بيع', ref: no, amount: paid, method: 'نقدي', note: '', customerId: sale.customerId });
   }
   saveDB();
@@ -880,10 +959,10 @@ ROUTES.invoices = function () {
     const due = saleDue(s);
     return '<button class="row-item" data-act="go" data-href="#/invoice/' + s.no + '">' +
       '<div class="grow"><div class="name">' + esc(s.no) + ' • ' + esc(custName(s.customerId)) + (s.void ? ' <span class="chip chip-danger">ملغي</span>' : '') + '</div>' +
-      '<div class="meta"><span class="num">' + fmtDate(s.date) + '</span>' + (s.lines.length > 1 ? ' • <span class="num">' + s.lines.length + '</span> أصناف' : '') + (due > 0 ? ' • باقي <span class="num">' + money(due) + '</span>' : '') + '</div></div>' +
-      '<div class="end"><div class="big num">' + money(saleTotal(s)) + '</div></div></button>';
+      '<div class="meta"><span class="num">' + fmtDate(s.date) + '</span>' + (s.lines.length > 1 ? ' • <span class="num">' + s.lines.length + '</span> أصناف' : '') + (due > 0 ? ' • باقي <span class="num">' + reportMoneyHTML(due) + '</span>' : '') + '</div></div>' +
+      '<div class="end"><div class="big num">' + reportMoneyHTML(saleTotal(s)) + '</div></div></button>';
   }).join('');
-  return head('الفواتير', 'اضغط فاتورة تشوفها أو تطبعها') +
+  return head('الفواتير', 'اضغط فاتورة تشوفها أو تطبعها') + reportMoneyControls() +
     '<div class="field">' + searchBox('inv-q', 'ابحث برقم الفاتورة أو العميل', ROUTES.invoices.q) + '</div>' +
     (list.length ? '<div class="rows">' + rows + '</div>' : emptyBox('مفيش فواتير لسه', '')) +
     '<div class="btnrow"><button class="btn btn-primary btn-block" data-act="go" data-href="#/sell"> فاتورة جديدة</button></div>';
@@ -900,12 +979,12 @@ ROUTES.invoice = function (r) {
       '<td class="n">' + fmt(l.qty) + '</td><td class="n">' + fmt(l.price) + '</td><td class="n">' + fmt(l.disc) + '</td><td class="n">' + fmt(lineTotal(l)) + '</td></tr>';
   }).join('');
   const pays = db.payments.filter(p => String(p.ref).toUpperCase() === s.no.toUpperCase());
-  const payRows = pays.map(p => '<tr><td class="num">' + fmtDate(p.date) + '</td><td>' + esc(p.method || '') + '</td><td class="n" style="color:' + (num(p.amount) < 0 ? 'var(--danger)' : 'var(--ok)') + '">' + fmt(p.amount) + '</td></tr>').join('');
+  const payRows = pays.map(p => '<tr' + (p.void ? ' style="opacity:.55"' : '') + '><td class="num">' + fmtDate(p.date) + '</td><td>' + esc(p.method || '') + (p.void ? ' <span class="chip chip-danger">ملغي</span>' : '') + '</td><td class="n" style="color:' + (num(p.amount) < 0 ? 'var(--danger)' : 'var(--ok)') + '">' + fmt(p.amount) + '</td><td class="n">' + (p.void ? '<button class="btn btn-sm" data-act="pay-restore" data-id="' + esc(p.id) + '">إرجاع</button>' : '<button class="btn btn-sm btn-danger" data-act="pay-void" data-id="' + esc(p.id) + '">حذف</button>') + '</td></tr>').join('');
   const rets = db.returns.filter(x => String(x.invoiceNo).toUpperCase() === s.no.toUpperCase());
   return '<button class="backlink" data-act="go" data-href="#/invoices">‹ كل الفواتير</button>' +
     head('فاتورة <span class="num">' + esc(s.no) + '</span>' + (s.void ? ' <span class="chip chip-danger">ملغي</span>' : ''),
       '<span class="num">' + fmtDate(s.date) + '</span> • ' + esc(custName(s.customerId))) +
-    (s.noTemp ? '<div class="info-box">ده مرجع مؤقت. استنى الرقم النهائي قبل الطباعة أو الإرسال.</div>' : '') +
+    (s.noTemp ? '<div class="info-box">رقم مؤقت — بيتحول للنهائي لما المزامنة تشتغل. تقدر تطبع بيه، والإرسال بيتفتح بعد الرقم النهائي.</div>' : '') +
     '<div class="card tight">' +
     '<div class="dl"><dt>العميل</dt><dd>' + esc(custName(s.customerId)) + '</dd>' +
     (s.site ? '<dt>الموقع</dt><dd>' + esc(s.site) + '</dd>' : '') +
@@ -923,7 +1002,7 @@ ROUTES.invoice = function (r) {
     (!s.void && due > 0 ? '<form class="card tight" data-form="invoice-terms" data-id="' + esc(s.id) + '"><div class="field"><label for="existing-invoice-due">ميعاد سداد الباقي (اختياري)</label><input id="existing-invoice-due" type="date" name="dueDate" value="' + esc(invoiceCreditDueDate(s)) + '"></div><button class="btn btn-sm" type="submit">احفظ ميعاد السداد</button></form>' : '') +
     voidHistoryHTML(s) +
     '<div class="btnrow">' +
-    (!s.void && !s.noTemp ? '<button class="btn btn-primary" data-act="print-sale" data-no="' + s.no + '">طباعة / PDF</button>' : '') +
+    (!s.void ? '<button class="btn btn-primary" data-act="print-sale" data-no="' + s.no + '">طباعة / PDF</button>' : '') +
     (!s.void ? '<button class="btn btn-ok" data-act="pay-add" data-ref="' + s.no + '"> دفعة</button>' : '') +
     (!s.void ? '<button class="btn" data-act="ret-new" data-no="' + s.no + '"> مرتجع</button>' : '') +
     '</div>' +
@@ -1074,7 +1153,7 @@ ROUTES.supply = function (r) {
 const JOB_TYPES = ['صيانة طابعة', 'تركيب شبكة'];
 const JOB_STATUS = ['مفتوحة', 'جارية', 'خلصت'];
 function newJobDraft() {
-  return { kind: 'job', date: todayISO(), type: 'صيانة طابعة', customerId: '', newCustName: '', newCustPhone: '', site: '', model: '', serial: '', blackMeter: '', colorMeter: '', desc: '', status: 'مفتوحة', labor: '', paid: '', note: '', nextNeed: '', parts: [], pickerOpen: false, pickerQ: '' };
+  return { kind: 'job', date: todayISO(), type: 'صيانة طابعة', customerId: '', deviceId: '', extras: [], responsible: '', responsiblePhone: '', partsAmount: '', transport: '', newCustName: '', newCustPhone: '', site: '', model: '', serial: '', blackMeter: '', colorMeter: '', desc: '', status: 'مفتوحة', labor: '', paid: '', note: '', nextNeed: '', parts: [], pickerOpen: false, pickerQ: '' };
 }
 ROUTES.jobs = function () {
   const st = ROUTES.jobs.st || '';
@@ -1087,26 +1166,35 @@ ROUTES.jobs = function () {
         j.status === 'جارية' ? '<span class="chip chip-info">جارية</span>' : '<span class="chip chip-warn">مفتوحة</span>';
     return '<button class="row-item" data-act="go" data-href="#/job/' + j.no + '">' +
       '<div class="grow"><div class="name">' + esc(j.no) + ' • ' + esc(j.type) + '</div>' +
-      '<div class="meta">' + esc(custName(j.customerId)) + ' • <span class="num">' + fmtDate(j.date) + '</span>' + (due > 0 ? ' • باقي <span class="num">' + money(due) + '</span>' : '') + '</div></div>' +
-      '<div class="end"><div class="big num">' + money(jobTotal(j)) + '</div></div>' + chip + '</button>';
+      '<div class="meta">' + esc(custName(j.customerId)) + ' • <span class="num">' + fmtDate(j.date) + '</span>' + (due > 0 ? ' • باقي <span class="num">' + reportMoneyHTML(due) + '</span>' : '') + '</div></div>' +
+      '<div class="end"><div class="big num">' + reportMoneyHTML(jobTotal(j)) + '</div></div>' + chip + '</button>';
   }).join('');
   const pills = ['', ...JOB_STATUS].map(s => '<button class="' + (st === s ? 'on' : '') + '" data-act="job-st" data-st="' + esc(s) + '">' + (s || 'الكل') + '</button>').join('');
-  return head('مهام الصيانة والتركيب', '<span class="num">' + db.jobs.length + '</span> مهمة') +
+  return head('مهام الصيانة والتركيب', '<span class="num">' + db.jobs.length + '</span> مهمة') + reportMoneyControls() +
     '<div class="pill-list">' + pills + '</div>' +
     '<div class="btnrow"><button class="btn btn-primary" data-act="go" data-href="#/job/new"> مهمة جديدة</button></div>' +
     (list.length ? '<div class="rows" style="margin-top:12px">' + rows + '</div>' : emptyBox('مفيش مهام مسجلة', ''));
 };
 ROUTES.job = function (r) {
-  if (r.arg === 'new') { if (!draft || draft.kind !== 'job') draft = newJobDraft(); return jobFormHTML(null); }
+  if (r.arg === 'new') {
+    const device = deviceById(qVal(r.q,'device'));
+    const origin = device && custById(device.customerId) ? device.id : '';
+    if (!draft || draft.kind !== 'job' || draft.editNo || (draft.originDevice || '') !== origin) {
+      draft = {...newJobDraft(),originDevice:origin};
+      if (origin) { draft.customerId = device.customerId; setJobDevice(draft,origin); }
+    }
+    return jobFormHTML(null);
+  }
   if (r.arg2 === 'edit') {
     const j = jobByNo(r.arg);
     if (!j) return head('المهمة مش موجودة');
-    draft = { kind: 'job', editNo: j.no, discountMode: j.discount && j.discount.mode, discountValue: j.discount && j.discount.value, date: j.date, type: j.type, customerId: j.customerId, newCustName: '', newCustPhone: '', site: j.site || '', model: j.model || '', serial: j.serial || '', desc: j.desc || '', status: j.status, labor: j.labor, paid: '', note: j.note || '', nextNeed: j.nextNeed || '', blackMeter: j.blackMeter == null ? '' : j.blackMeter, colorMeter: j.colorMeter == null ? '' : j.colorMeter, parts: (j.parts || []).map(p => ({ ...p, fromOriginal: true })), pickerOpen: false, pickerQ: '' };
+    draft = { kind: 'job', editNo: j.no, discountMode: j.discount && j.discount.mode, discountValue: j.discount && j.discount.value, date: j.date, type: j.type, customerId: j.customerId, deviceId: deviceForRecord(j)?.id || '', originalDeviceId: j.deviceId || '', responsible: j.responsible || '', responsiblePhone: j.responsiblePhone || '', partsAmount: j.partsAmount == null ? '' : j.partsAmount, transport: j.transport == null ? '' : j.transport, extras: (j.moreMachines || []).map(m => ({ deviceId: m.deviceId || '', model: m.model || '', serial: m.serial || '', responsible: m.responsible || '', responsiblePhone: m.responsiblePhone || '', labor: m.labor == null ? '' : m.labor, partsAmount: m.partsAmount == null ? '' : m.partsAmount, parts: (m.parts || []).map(p => ({ ...p })), blackMeter: m.blackMeter == null ? '' : m.blackMeter, colorMeter: m.colorMeter == null ? '' : m.colorMeter })), newCustName: '', newCustPhone: '', site: j.site || '', model: j.model || '', serial: j.serial || '', desc: j.desc || '', status: j.status, labor: j.labor, paid: '', note: j.note || '', nextNeed: j.nextNeed || '', blackMeter: j.blackMeter == null ? '' : j.blackMeter, colorMeter: j.colorMeter == null ? '' : j.colorMeter, parts: (j.parts || []).map(p => ({ ...p, fromOriginal: true })), pickerOpen: false, pickerQ: '' };
     return jobFormHTML(j);
   }
   const j = jobByNo(r.arg);
   if (!j) return head('المهمة مش موجودة') + '<div class="card">' + emptyBox('رقم المهمة ده مش موجود', '') + '</div>';
   const total = jobTotal(j), paid = jobPaid(j), due = jobDue(j);
+  const linkedDevice = deviceForRecord(j);
   const parts = (j.parts || []).map((p, i) => {
     const it = itemById(p.itemId) || { name: 'صنف محذوف', code: '' };
     return '<tr><td class="num">' + (i + 1) + '</td><td>' + esc(it.name) + '</td><td class="n">' + fmt(p.qty) + '</td><td class="n">' + fmt(p.price) + '</td><td class="n">' + fmt(num(p.qty) * num(p.price)) + '</td></tr>';
@@ -1119,45 +1207,94 @@ ROUTES.job = function (r) {
     '<dt>الحالة</dt><dd>' + esc(j.status) + '</dd>' +
     (j.visitTime ? '<dt>وقت الزيارة وقت الحجز</dt><dd class="num">' + esc(apptTimeLabel(j.visitTime) || j.visitTime) + '</dd>' : '') +
     (j.site ? '<dt>الموقع</dt><dd>' + esc(j.site) + '</dd>' : '') +
-    (j.model ? '<dt>الموديل</dt><dd>' + esc(j.model) + '</dd>' : '') +
-    (j.serial ? '<dt>السيريال</dt><dd class="num">' + esc(j.serial) + '</dd>' : '') +
+    (jobIsMulti(j) ? '' : (linkedDevice ? '<dt>الجهاز المرتبط</dt><dd><button class="btn btn-sm" data-act="go" data-href="#/device/' + esc(linkedDevice.id) + '">' + esc(deviceDisplay(linkedDevice)) + '</button></dd>' : '') + (j.model ? '<dt>الموديل</dt><dd>' + esc(j.model) + '</dd>' : '') + (j.serial ? '<dt>السيريال</dt><dd class="num">' + esc(j.serial) + '</dd>' : '')) +
     ((num(j.blackMeter) || num(j.colorMeter)) ? '<dt>عداد أسود</dt><dd class="num">' + fmt(j.blackMeter) + '</dd><dt>عداد ألوان</dt><dd class="num">' + fmt(j.colorMeter) + '</dd>' : '') +
     (j.desc ? '<dt>وصف الشغل</dt><dd>' + esc(j.desc) + '</dd>' : '') +
     (j.nextNeed ? '<dt>الزيارة الجاية محتاجة</dt><dd>' + esc(j.nextNeed) + '</dd>' : '') +
     '</div></div>' +
-    (parts ? '<div class="section">القطع المستخدمة</div><div class="card" style="padding:8px 10px"><table class="tbl"><thead><tr><th>#</th><th>الصنف</th><th class="n">كمية</th><th class="n">سعر</th><th class="n">إجمالي</th></tr></thead><tbody>' + parts + '</tbody></table></div>' : '') +
-    '<div class="card tight">' + row2('المصنعية', money(j.labor)) + row2('قيمة القطع', money(jobPartsValue(j))) + discountRows(j, jobSubtotal(j)) +
+    (parts && !jobIsMulti(j) ? '<div class="section">القطع المستخدمة</div><div class="card" style="padding:8px 10px"><table class="tbl"><thead><tr><th>#</th><th>الصنف</th><th class="n">كمية</th><th class="n">سعر</th><th class="n">إجمالي</th></tr></thead><tbody>' + parts + '</tbody></table></div>' : '') +
+    (jobIsMulti(j) ? '<div class="section">الماكينات والتكاليف</div>' + jobMachines(j).map((m, i) => {
+      const dv = m.deviceId ? deviceById(m.deviceId) : null;
+      return '<div class="card tight" style="margin-bottom:8px">' +
+        '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px"><b>' + (i + 1) + '. ' + esc(machineTitleText(m)) + '</b>' + (dv ? '<button class="btn btn-sm" data-act="go" data-href="#/device/' + esc(dv.id) + '">ملف الجهاز</button>' : '') + '</div>' +
+        (m.model || m.serial ? '<div class="small muted">' + esc([m.model, m.serial ? 'سيريال ' + m.serial : ''].filter(Boolean).join(' • ')) + '</div>' : '') +
+        ((m.responsible || m.responsiblePhone) ? '<div class="small" style="margin-top:3px">المسؤول: ' + operatorHTML(m) + '</div>' : '') +
+        ((m.parts || []).length ? '<div class="small muted" style="margin-top:3px">' + m.parts.map(p => esc((p.itemId ? ((itemById(p.itemId) || {}).name || 'قطعة') : (p.name || 'قطعة')) + ' × ' + fmt(p.qty) + ' = ' + money(num(p.qty) * num(p.price)))).join(' • ') + '</div>' : '') +
+        '<div class="small" style="margin-top:4px;display:flex;gap:14px;flex-wrap:wrap"><span>مصنعية <b class="num">' + money(m.labor) + '</b></span><span>قطع <b class="num">' + money(machinePartsValue(m)) + '</b></span>' + (m.blackMeter !== '' && m.blackMeter != null ? '<span>عداد أسود <b class="num">' + fmt(m.blackMeter) + '</b></span>' : '') + (m.colorMeter !== '' && m.colorMeter != null && num(m.colorMeter) ? '<span>عداد ألوان <b class="num">' + fmt(m.colorMeter) + '</b></span>' : '') + '</div>' +
+        '</div>';
+    }).join('') : '') +
+    '<div class="card tight">' + (jobIsMulti(j) ? row2('مصنعية الماكينات', money(machinesLabor(j))) + row2('قطع غيار الماكينات', money(machinesParts(j)))  : row2('المصنعية', money(j.labor)) + row2('قيمة القطع', money(machinesParts(j)))) + discountRows(j, jobSubtotal(j)) +
     '<div class="hr"></div>' + row2('<b>إجمالي المهمة</b>', '<b class="num">' + money(total) + '</b>') +
-    row2('المدفوع', money(paid)) + row2('<b>الباقي</b>', '<b class="num">' + money(due) + '</b>') + '</div>' +
+    row2('المدفوع', money(paid)) + row2('<b>الباقي</b>', '<b class="num">' + money(due) + '</b>') +
+    (jobTransport(j) ? '<div class="hr"></div>' + row2('المواصلات (عليك)', '<span class="num" style="color:var(--danger)">- ' + money(jobTransport(j)) + '</span>') + row2('<b>صافي المهمة بعد المواصلات</b>', '<b class="num">' + money(jobNet(j)) + '</b>') : '') + '</div>' +
     (pays.length ? '<div class="section">الدفعات</div><div class="card" style="padding:8px 10px"><table class="tbl"><tbody>' +
-      pays.map(p => '<tr><td class="num">' + fmtDate(p.date) + '</td><td>' + esc(p.method || '') + '</td><td class="n">' + fmt(p.amount) + '</td></tr>').join('') + '</tbody></table></div>' : '') +
+      pays.map(p => '<tr' + (p.void ? ' style="opacity:.55"' : '') + '><td class="num">' + fmtDate(p.date) + '</td><td>' + esc(p.method || '') + (p.void ? ' <span class="chip chip-danger">ملغي</span>' : '') + '</td><td class="n">' + fmt(p.amount) + '</td><td class="n">' + (p.void ? '<button class="btn btn-sm" data-act="pay-restore" data-id="' + esc(p.id) + '">إرجاع</button>' : '<button class="btn btn-sm btn-danger" data-act="pay-void" data-id="' + esc(p.id) + '">حذف</button>') + '</td></tr>').join('') + '</tbody></table></div>' : '') +
     (j.void ? '<div class="danger-box">المهمة ملغية ومش محسوبة في الحسابات.</div><div class="btnrow"><button class="btn btn-ok btn-block" data-act="job-restore" data-no="' + esc(j.no) + '">إرجاع المهمة</button></div>' : '') +
     voidHistoryHTML(j) +
     '<div class="btnrow">' +
-    (j.noTemp ? '<span class="small muted">ده مرجع مؤقت. استنى الرقم النهائي قبل الطباعة.</span>' : '') +
-    (!j.void && !j.noTemp ? '<button class="btn btn-primary" data-act="print-job" data-no="' + j.no + '">طباعة / PDF</button>' : '') +
+    (j.noTemp ? '<span class="small muted">رقم مؤقت — بيتحول للنهائي لما المزامنة تشتغل، وتقدر تطبع بيه دلوقتي.</span>' : '') +
+    (!j.void ? '<button class="btn btn-primary" data-act="print-job" data-no="' + j.no + '">طباعة / PDF</button>' : '') +
     (!j.void ? '<button class="btn btn-ok" data-act="pay-add" data-ref="' + j.no + '"> دفعة</button>' : '') +
     '</div>' +
     (!j.void ? '<div class="btnrow"><button class="btn" data-act="warranty-from-job" data-no="' + j.no + '">ضمان للجهاز</button><button class="btn" data-act="job-status" data-no="' + j.no + '">تغيير الحالة</button>' +
       '<button class="btn" data-act="go" data-href="#/job/' + j.no + '/edit"> تعديل</button></div>' +
       '<div class="btnrow"><button class="btn btn-danger btn-block" data-act="job-void" data-no="' + j.no + '">إلغاء المهمة (بدون مسح)</button></div>' : '') +
     (!j.void ? followUpBlock('job', j.no) : '');
+  if (j.noTemp && typeof flushPendingNos === 'function') setTimeout(flushPendingNos, 60);
 };
+function draftMachineParts(m) {
+  if (!draft) return [];
+  if (m === 0) { draft.parts = draft.parts || []; return draft.parts; }
+  const e = (draft.extras || [])[m - 1];
+  if (!e) return [];
+  e.parts = e.parts || [];
+  return e.parts;
+}
 function jobFormHTML(j) {
   const d = draft;
   const isEdit = !!d.editNo;
   const custOpts = '<option value="">بدون عميل</option>' +
     db.customers.map(c => '<option value="' + c.id + '"' + (d.customerId === c.id ? ' selected' : '') + '>' + esc(c.name) + (c.phone ? ' • ' + esc(c.phone) : '') + '</option>').join('') +
     '<option value="__new"' + (d.customerId === '__new' ? ' selected' : '') + '>+ عميل جديد</option>';
-  const partRows = d.parts.map((p, idx) => {
-    const it = itemById(p.itemId) || { name: '؟', code: '' };
-    return '<div class="line-edit"><div class="top"><div class="nm">' + esc(it.name) + '</div>' +
-      '<button class="btn btn-sm btn-danger" data-act="job-del-part" data-i="' + idx + '">حذف</button></div>' +
-      '<div class="qty"><div><label>الكمية</label><input type="number" inputmode="decimal" step="any" value="' + esc(p.qty) + '" data-live="job-part" data-i="' + idx + '" data-f="qty"></div>' +
-      '<div><label>السعر</label><input type="number" inputmode="decimal" step="any" value="' + esc(p.price) + '" data-live="job-part" data-i="' + idx + '" data-f="price"></div>' +
-      '<div><label>&nbsp;</label><div class="small muted" style="padding-top:11px">متاح <b class="num">' + fmt(stockOf(p.itemId)) + '</b></div></div></div>' +
+  const devices = d.customerId && d.customerId !== '__new' ? devicesOf(d.customerId) : [];
+  const deviceOpts = sel => '<option value="">من غير ربط بجهاز</option>' + devices.map(x => '<option value="' + esc(x.id) + '"' + (sel === x.id ? ' selected' : '') + '>' + esc(deviceOptionLabel(x)) + '</option>').join('');
+  const mCard = i => {
+    const e = i === 0 ? { deviceId: d.deviceId, model: d.model, serial: d.serial, responsible: d.responsible, labor: d.labor, partsAmount: d.partsAmount, blackMeter: d.blackMeter, colorMeter: d.colorMeter } : (d.extras[i - 1] || {});
+    const lv = i === 0 ? 'job-head' : 'job-machine';
+    const ix = i === 0 ? '' : ' data-i="' + (i - 1) + '"';
+    return '<div class="card tight" style="margin-bottom:10px">' +
+      '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px"><b>الماكينة ' + (i + 1) + '</b>' +
+      (i === 0 ? '' : '<button type="button" class="btn btn-sm btn-danger" data-act="job-del-machine" data-i="' + (i - 1) + '">حذف</button>') + '</div>' +
+      (devices.length ? '<div class="field"><label>من أجهزة العميل</label><select data-live="' + lv + '"' + ix + ' data-f="deviceId">' + deviceOpts(e.deviceId) + '</select></div>' : '') +
+      '<div class="grid2"><div class="field"><label>الموديل</label><input value="' + esc(e.model || '') + '" data-live="' + lv + '"' + ix + ' data-f="model"></div>' +
+      '<div class="field"><label>السيريال</label><input value="' + esc(e.serial || '') + '" data-live="' + lv + '"' + ix + ' data-f="serial"></div></div>' +
+      '<div class="grid2"><div class="field"><label>المسؤول عند العميل</label><input value="' + esc(e.responsible || '') + '" placeholder="عم، أحمد، محمد" data-live="' + lv + '"' + ix + ' data-f="responsible"></div>' +
+      '<div class="field"><label>تليفون المسؤول</label><input type="tel" inputmode="tel" value="' + esc(e.responsiblePhone || '') + '" placeholder="01xxxxxxxxx" data-live="' + lv + '"' + ix + ' data-f="responsiblePhone"></div></div>' +
+      '<div class="field"><label>مصنعية الماكينة</label><input type="number" inputmode="decimal" step="any" placeholder="0" value="' + esc(e.labor == null ? '' : e.labor) + '" data-live="' + lv + '"' + ix + ' data-f="labor"></div>' +
+      '<div class="grid2"><div class="field"><label>عداد أسود</label><input type="number" inputmode="numeric" placeholder="0" value="' + esc(e.blackMeter == null ? '' : e.blackMeter) + '" data-live="' + lv + '"' + ix + ' data-f="blackMeter"></div>' +
+      '<div class="field"><label>عداد ألوان</label><input type="number" inputmode="numeric" placeholder="0" value="' + esc(e.colorMeter == null ? '' : e.colorMeter) + '" data-live="' + lv + '"' + ix + ' data-f="colorMeter"></div></div>' +
+      partsBlock(i) +
+      '</div>';
+  };
+  const partLine = (p, m, idx) => {
+    const it = p.itemId ? itemById(p.itemId) : null;
+    return '<div class="line-edit"><div class="top"><div class="nm">' + esc(it ? it.name : (p.name || 'قطعة من غير المخزن')) + '</div>' +
+      '<button type="button" class="btn btn-sm btn-danger" data-act="job-del-part" data-m="' + m + '" data-i="' + idx + '">حذف</button></div>' +
+      (it ? '' : '<div class="field"><label>اسم القطعة</label><input value="' + esc(p.name || '') + '" placeholder="وصف القطعة" data-live="job-part" data-m="' + m + '" data-i="' + idx + '" data-f="name"></div>') +
+      '<div class="qty"><div><label>الكمية</label><input type="number" inputmode="decimal" step="any" value="' + esc(p.qty) + '" data-live="job-part" data-m="' + m + '" data-i="' + idx + '" data-f="qty"></div>' +
+      '<div><label>السعر</label><input type="number" inputmode="decimal" step="any" value="' + esc(p.price) + '" data-live="job-part" data-m="' + m + '" data-i="' + idx + '" data-f="price"></div>' +
+      (it ? '<div><label>&nbsp;</label><div class="small muted" style="padding-top:11px">متاح <b class="num">' + fmt(stockOf(it.id)) + '</b></div></div>' : '') + '</div>' +
       '<div class="line-sum"><span>قيمة القطع: <b class="num">' + money(num(p.qty) * num(p.price)) + '</b></span></div></div>';
-  }).join('');
+  };
+  const partsBlock = m => {
+    const arr = m === 0 ? (d.parts || []) : (((d.extras || [])[m - 1] || {}).parts || []);
+    const val = arr.reduce((a, p) => a + num(p.qty) * num(p.price), 0);
+    return '<div class="small muted" style="margin-top:10px">قطع الغيار المستخدمة في الماكينة</div>' +
+      (arr.length ? arr.map((p, idx) => partLine(p, m, idx)).join('') : '<div class="small muted">مفيش قطع على الماكينة دي</div>') +
+      '<div class="btnrow"><button type="button" class="btn btn-sm" data-act="job-add-part" data-i="' + m + '">+ قطعة من المخزن</button>' +
+      '<button type="button" class="btn btn-sm" data-act="job-add-free-part" data-i="' + m + '">+ قطعة حرة</button></div>' +
+      '<div class="small">إجمالي قطع الماكينة: <b class="num">' + money(val) + '</b></div>';
+  };
   const total = jobTotal(d);
   return '<button class="backlink" data-act="go" data-href="' + (isEdit ? '#/job/' + d.editNo : '#/jobs') + '">‹ رجوع</button>' +
     head(isEdit ? 'تعديل مهمة <span class="num">' + esc(d.editNo) + '</span>' : 'مهمة جديدة', isEdit ? '' : syncNumbersOn() ? 'الرقم بيتحدد عند الحفظ، وممكن يبقى مؤقت لو النت ضعيف' : 'رقم المهمة <b class="num">' + nextJobNo() + '</b> لما تحفظ') +
@@ -1168,20 +1305,17 @@ function jobFormHTML(j) {
     (d.customerId === '__new' ? '<div class="grid2"><div class="field"><label>اسم العميل</label><input value="' + esc(d.newCustName) + '" data-live="job-head" data-f="newCustName"></div>' +
       '<div class="field"><label>التليفون</label><input type="tel" value="' + esc(d.newCustPhone) + '" data-live="job-head" data-f="newCustPhone"></div></div>' : '') +
     '<div class="field"><label>الموقع / الفرع</label><input value="' + esc(d.site) + '" data-live="job-head" data-f="site"></div>' +
-    '<div class="grid2"><div class="field"><label>الموديل</label><input value="' + esc(d.model) + '" data-live="job-head" data-f="model"></div>' +
-    '<div class="field"><label>السيريال</label><input value="' + esc(d.serial) + '" data-live="job-head" data-f="serial"></div></div>' +
-    '<div class="grid2"><div class="field"><label>عداد أسود</label><input type="number" inputmode="numeric" value="' + esc(d.blackMeter) + '" placeholder="0" data-live="job-head" data-f="blackMeter"></div>' +
-    '<div class="field"><label>عداد ألوان</label><input type="number" inputmode="numeric" value="' + esc(d.colorMeter) + '" placeholder="0" data-live="job-head" data-f="colorMeter"></div></div>' +
+    '<div class="section">الماكينات</div>' +
+    mCard(0) + (d.extras || []).map((_, i) => mCard(i + 1)).join('') +
+    '<button type="button" class="btn btn-block" data-act="job-add-machine">+ إضافة ماكينة تانية</button>' +
+    (!devices.length && d.customerId && d.customerId !== '__new' ? '<div class="hint tiny muted">مفيش أجهزة مسجلة للعميل ده. اكتب بيانات الماكينة هنا، أو سجلها من صفحة العميل عشان تاريخها يبان.</div>' : '') +
     '<div class="field"><label>وصف الشغل</label><textarea data-live="job-head" data-f="desc">' + esc(d.desc) + '</textarea></div>' +
     '<div class="field"><label>الحالة</label><select data-live="job-head" data-f="status">' + JOB_STATUS.map(s => '<option' + (d.status === s ? ' selected' : '') + '>' + s + '</option>').join('') + '</select></div>' +
     '</div>' +
-    '<div class="section">القطع المستخدمة (بتنزل من المخزن)</div>' +
-    (d.parts.length ? partRows : '<div class="card tight center muted small">مفيش قطع</div>') +
-    '<button class="btn btn-block" data-act="job-add-part"> أضف قطعة</button>' +
     (d.pickerOpen ? itemPickerHTML('job') : '') +
     '<div class="card">' +
-    '<div class="field"><label>المصنعية</label><input type="number" inputmode="decimal" step="any" value="' + esc(d.labor) + '" placeholder="0" data-live="job-head" data-f="labor"></div>' +
     (isEdit ? '' : '<div class="field"><label>المدفوع الآن (اختياري)</label><input type="number" inputmode="decimal" step="any" value="' + esc(d.paid) + '" placeholder="0" data-live="job-head" data-f="paid"></div>') +
+    '<div class="field"><label>المواصلات (بتتخصم من مصنعيتك ومش على العميل)</label><input type="number" inputmode="decimal" step="any" value="' + esc(d.transport) + '" placeholder="0" data-live="job-head" data-f="transport"></div>' +
     '<div class="field"><label>الزيارة الجاية محتاجة إيه</label><input value="' + esc(d.nextNeed) + '" placeholder="تونر، درم..." data-live="job-head" data-f="nextNeed"></div>' +
     '<div class="btnrow" style="margin-top:0">' + ['تونر','درم','فيوزر','بكرة سحب','قطع أخرى'].map(x => '<button type="button" class="btn btn-sm" data-act="job-need-chip" data-t="' + x + '">' + x + '</button>').join('') + '</div>' +
     '<div class="field"><label>ملاحظات</label><input value="' + esc(d.note) + '" data-live="job-head" data-f="note"></div>' +
@@ -1193,44 +1327,72 @@ function jobFormHTML(j) {
 async function saveJob() {
   if (!draft) return;
   const d = draft;
+  function buildParts(arr) {
+    return (arr || []).filter(p => p.itemId || String(p.name || '').trim() || num(p.qty)).map(p => {
+      const out = { qty: num(p.qty), price: num(p.price) };
+      if (p.itemId) { out.itemId = p.itemId; if (p.fromOriginal && Object.prototype.hasOwnProperty.call(p, 'unitCost')) out.unitCost = p.unitCost; else out.unitCost = recordedItemCost(p.itemId); }
+      else out.name = String(p.name || '').trim();
+      return out;
+    });
+  }
   const reduction = discountCalc(d, jobSubtotal(d));
   if (reduction.error) return toast(reduction.error, true);
   const isEdit = !!d.editNo;
+  const existingJob = isEdit ? jobByNo(d.editNo) : null;
+  if (isEdit && !existingJob) return toast('المهمة مش موجودة', true);
+  const deviceId = d.deviceId || (existingJob && d.originalDeviceId && !deviceById(d.originalDeviceId) && d.customerId === existingJob.customerId ? d.originalDeviceId : '');
+  const linked = deviceId ? deviceById(deviceId) : null;
+  if (linked && linked.customerId !== d.customerId) return toast('اختار جهاز تابع لنفس العميل', true);
+  if (d.deviceId && !linked) return toast('الجهاز مش متاح دلوقتي. اختار جهاز تاني أو كمّل من غير ربط.', true);
   const need = {};
-  d.parts.forEach(p => { need[p.itemId] = (need[p.itemId] || 0) + num(p.qty); });
+  [d.parts || [], ...(d.extras || []).map(e => e.parts || [])].forEach(arr => arr.forEach(p => { if (p.itemId) need[p.itemId] = (need[p.itemId] || 0) + num(p.qty); }));
   for (const id in need) {
     if (need[id] <= 0) return toast('في قطعة بكمية صفر', true);
     const avail = stockOf(id);
-    const already = isEdit ? (() => { const j = jobByNo(d.editNo); let a = 0; (j.parts || []).forEach(p => { if (p.itemId === id) a += num(p.qty); }); return a; })() : 0;
+    let already = 0;
+    if (isEdit && existingJob) {
+      [...(existingJob.parts || []), ...(existingJob.moreMachines || []).reduce((acc, m) => acc.concat(m.parts || []), [])].forEach(p => { if (p.itemId === id) already += num(p.qty); });
+    }
     if (need[id] > avail + already) {
       const it = itemById(id);
       return toast('الرصيد المتاح من «' + (it ? it.name : '؟') + '» هو ' + fmt(avail) + ' فقط.', true);
     }
   }
+  const entries = [];
+  const seenDev = {};
+  const addMachine = e => {
+    const m = String(e.model || '').trim(), sr = String(e.serial || '').trim();
+    let id = e.deviceId && deviceById(e.deviceId) && deviceById(e.deviceId).customerId === d.customerId ? e.deviceId : '';
+    if (!id && d.customerId && d.customerId !== '__new') { const u = uniqueCustomerDevice(d.customerId, sr); if (u) id = u.id; }
+    if (!id && !m && !sr) return;
+    if (id && seenDev[id]) return;
+    if (id) seenDev[id] = true;
+    entries.push({ deviceId: id, model: m, serial: sr, parts: e.parts || [], responsible: String(e.responsible || '').trim(), responsiblePhone: arDigits(String(e.responsiblePhone || '')).replace(/[^\d+]/g, ''), labor: e.labor === '' || e.labor == null ? 0 : num(e.labor), partsAmount: e.partsAmount === '' || e.partsAmount == null ? 0 : num(e.partsAmount), blackMeter: e.blackMeter === '' || e.blackMeter == null ? '' : num(e.blackMeter), colorMeter: e.colorMeter === '' || e.colorMeter == null ? '' : num(e.colorMeter) });
+  };
+  addMachine({ deviceId, model: d.model, serial: d.serial, responsible: d.responsible, responsiblePhone: d.responsiblePhone, labor: d.labor, partsAmount: d.partsAmount, parts: buildParts(d.parts), blackMeter: d.blackMeter, colorMeter: d.colorMeter });
+  (d.extras || []).forEach(e => addMachine({ ...e, parts: buildParts(e.parts) }));
+  const first = entries[0] || { deviceId: '', model: '', serial: '', responsible: '', responsiblePhone: '', labor: 0, partsAmount: 0, parts: [], blackMeter: '', colorMeter: '' };
+  const moreMachines = entries.slice(1);
   let customerId = d.customerId;
   if (customerId === '__new') {
     if (!d.newCustName.trim()) return toast('اكتب اسم العميل الجديد', true);
     const c = { id: uid(), code: bumpCustomer(), name: d.newCustName.trim(), phone: arDigits(d.newCustPhone).trim(), address: '', note: '' };
     db.customers.push(c); customerId = c.id;
   }
-  const parts = d.parts.map(p => {
-    const out = { itemId: p.itemId, qty: num(p.qty), price: num(p.price) };
-    if (p.fromOriginal) { if (Object.prototype.hasOwnProperty.call(p, 'unitCost')) out.unitCost = p.unitCost; }
-    else out.unitCost = recordedItemCost(p.itemId);
-    return out;
-  });
   if (isEdit) {
     const j = jobByNo(d.editNo);
-    Object.assign(j, { discount: reduction.discount, date: d.date, type: d.type, customerId: customerId === '__new' ? '' : customerId, site: d.site.trim(), model: d.model.trim(), serial: d.serial.trim(), desc: d.desc.trim(), status: d.status, labor: num(d.labor), note: d.note.trim(), nextNeed: String(d.nextNeed || '').trim(), parts, blackMeter: d.blackMeter === '' ? '' : num(d.blackMeter), colorMeter: d.colorMeter === '' ? '' : num(d.colorMeter) });
+    Object.assign(j, { deviceId: first.deviceId, moreMachines, discount: reduction.discount, date: d.date, type: d.type, customerId: customerId === '__new' ? '' : customerId, site: d.site.trim(), model: first.model, serial: first.serial, desc: d.desc.trim(), status: d.status, labor: first.labor, responsible: first.responsible, responsiblePhone: first.responsiblePhone, partsAmount: first.partsAmount, transport: num(d.transport), note: d.note.trim(), nextNeed: String(d.nextNeed || '').trim(), parts: first.parts, blackMeter: first.blackMeter, colorMeter: first.colorMeter });
     saveDB(); draft = null; toast('اتعدلت المهمة ' + j.no); go('#/job/' + j.no); return;
   }
   const nn = syncNumbersOn() ? await takeNo('job') : takeNoLocal('job');
   const no = nn.no;
-  const job = { id: uid(), no, discount: reduction.discount, date: d.date || todayISO(), type: d.type, customerId: customerId === '__new' ? '' : customerId, site: d.site.trim(), model: d.model.trim(), serial: d.serial.trim(), desc: d.desc.trim(), status: d.status, labor: num(d.labor), note: d.note.trim(), nextNeed: String(d.nextNeed || '').trim(), parts, blackMeter: d.blackMeter === '' ? '' : num(d.blackMeter), colorMeter: d.colorMeter === '' ? '' : num(d.colorMeter), void: false, createdAt: new Date().toISOString() };
+  const job = { id: uid(), no, deviceId: first.deviceId, moreMachines, discount: reduction.discount, date: d.date || todayISO(), type: d.type, customerId: customerId === '__new' ? '' : customerId, site: d.site.trim(), model: first.model, serial: first.serial, desc: d.desc.trim(), status: d.status, labor: first.labor, responsible: first.responsible, responsiblePhone: first.responsiblePhone, partsAmount: first.partsAmount, transport: num(d.transport), note: d.note.trim(), nextNeed: String(d.nextNeed || '').trim(), parts: first.parts, blackMeter: first.blackMeter, colorMeter: first.colorMeter, void: false, createdAt: new Date().toISOString() };
   if (nn.temp) job.noTemp = true;
   db.jobs.push(job);
   const paid = cashRound(num(d.paid));
-  if (paid) db.payments.push({ id: uid(), date: job.date, type: 'مهمة خدمة', ref: no, amount: paid, method: 'نقدي', note: '', customerId: job.customerId });
+  if (paid && (!isDuplicatePayment(db.payments, no, paid, job.date) || confirmDuplicatePayment(paid, no))) {
+    db.payments.push({ id: uid(), date: job.date, type: 'مهمة خدمة', ref: no, amount: paid, method: 'نقدي', note: '', customerId: job.customerId });
+  }
   saveDB(); draft = null; toast('اتحفظت المهمة ' + no); go('#/job/' + no);
 }
 /* ============ FAULTS KB ============ */
@@ -1315,13 +1477,14 @@ ROUTES.customer = function (r) {
     '<div class="kpi-grid">' + kpi('المستحق عليه', money(due), due > 0 ? 'warn' : '') + kpi('عدد الفواتير', fmt(sales.length)) + '</div>' +
     (c.note ? '<div class="card tight small">' + esc(c.note) + '</div>' : '') +
     '<div class="btnrow"><button class="btn" data-act="go" data-href="#/customer/' + c.id + '/edit"> تعديل البيانات</button>' +
-    '<button class="btn" data-act="go" data-href="#/sell"> فاتورة</button></div>' +
-    '<div class="section">الفواتير</div>' + (sales.length ? '<div class="rows">' + sRows + '</div>' : '<div class="small muted">مفيش فواتير</div>') +
-    '<div class="section">المهام</div>' + (jobs.length ? '<div class="rows">' + jRows + '</div>' : '<div class="small muted">مفيش مهام</div>') +
+    '<button class="btn" data-act="go" data-href="#/sell"> فاتورة</button>' +
+    '<button class="btn" data-act="go" data-href="#/maint/customer/' + c.id + '">سجل صيانة</button></div>' +
     '<div class="section">الأجهزة</div>' +
-    (devicesOf(c.id).length ? '<div class="rows">' + devicesOf(c.id).map(dv => '<button class="row-item" data-act="go" data-href="#/device/' + dv.id + '"><div class="grow"><div class="name">' + esc(dv.device || 'جهاز') + '</div><div class="meta">' + (dv.serial ? 'سيريال <span class="num">' + esc(dv.serial) + '</span>' : '') + (dv.installDate ? ' • <span class="num">' + fmtDate(dv.installDate) + '</span>' : '') + '</div></div><span class="chev">‹</span></button>').join('') + '</div>'
+    (devicesOf(c.id).length ? '<div class="rows">' + devicesOf(c.id).map(dv => '<button class="row-item" data-act="go" data-href="#/device/' + dv.id + '"><div class="grow"><div class="name">' + esc(dv.device || 'جهاز') + '</div><div class="meta">' + (dv.model && dv.model !== dv.device ? esc(dv.model) + ' • ' : '') + (dv.serial ? 'سيريال <span class="num">' + esc(dv.serial) + '</span>' : '') + '</div></div><span class="chev">‹</span></button>').join('') + '</div>'
       : '<div class="small muted">مفيش أجهزة مسجلة</div>') +
-    '<div class="btnrow"><button class="btn btn-sm" data-act="go" data-href="#/device/new?c=' + c.id + '">+ جهاز للعميل</button></div>';
+    '<div class="btnrow"><button class="btn btn-sm" data-act="go" data-href="#/device/new?c=' + c.id + '">+ جهاز للعميل</button></div>' +
+    '<div class="section">الفواتير</div>' + (sales.length ? '<div class="rows">' + sRows + '</div>' : '<div class="small muted">مفيش فواتير</div>') +
+    '<div class="section">المهام</div>' + (jobs.length ? '<div class="rows">' + jRows + '</div>' : '<div class="small muted">مفيش مهام</div>');
 };
 function customerForm(c) {
   const isNew = !c;
@@ -1342,10 +1505,11 @@ ROUTES.payments = function (r) {
   const preRef = (r.arg || '').replace('ref=', '') || payPrefill;
   payPrefill = '';
   const list = db.payments.slice().sort((a, b) => String(b.date).localeCompare(String(a.date)));
-  const rows = list.slice(0, 60).map(p => '<div class="row-item" style="cursor:default"><div class="grow"><div class="name">' + esc(p.ref || '—') + ' • ' + esc(p.type || '') + '</div>' +
+  const rows = list.slice(0, 60).map(p => '<div class="row-item" style="cursor:default' + (p.void ? ';opacity:.55' : '') + '"><div class="grow"><div class="name">' + esc(p.ref || '—') + ' • ' + esc(p.type || '') + (p.void ? ' <span class="chip chip-danger">ملغي</span>' : '') + '</div>' +
     '<div class="meta"><span class="num">' + fmtDate(p.date) + '</span> • ' + esc(p.method || '') + (p.note ? ' • ' + esc(p.note) : '') + '</div></div>' +
-    '<div class="end"><div class="big num" style="color:' + (num(p.amount) < 0 ? 'var(--danger)' : 'var(--ok)') + '">' + money(p.amount) + '</div></div></div>').join('');
-  const total = list.reduce((a, p) => a + num(p.amount), 0);
+    '<div class="end"><div class="big num" style="color:' + (num(p.amount) < 0 ? 'var(--danger)' : 'var(--ok)') + '">' + money(p.amount) + '</div>' +
+    '<div>' + (p.void ? '<button class="btn btn-sm" data-act="pay-restore" data-id="' + esc(p.id) + '">إرجاع</button>' : '<button class="btn btn-sm btn-danger" data-act="pay-void" data-id="' + esc(p.id) + '">حذف</button>') + '</div></div></div>').join('');
+  const total = list.filter(p => !p.void).reduce((a, p) => a + num(p.amount), 0);
   return head('المدفوعات والتحصيل', 'الإجمالي <b class="num">' + money(total) + '</b>') +
     '<div class="card">' +
     '<h3>تسجيل دفعة</h3>' +
@@ -1452,13 +1616,13 @@ ROUTES.reports = function () {
     activeSales().forEach(s => { if (monthKey(s.date) === mk) sales += saleTotal(s); });
     (db.purchases || []).forEach(p => { if (!p.void && monthKey(p.date) === mk) supply += purchaseTotal(p); });
     db.returns.forEach(x => { if (monthKey(x.date) === mk) ret += num(x.value); });
-    db.payments.forEach(p => { if (monthKey(p.date) === mk && p.method !== 'آجل') collect += num(p.amount); });
-    return '<tr><td>' + monthLabel(mk) + '</td><td class="n">' + fmt(sales) + '</td><td class="n">' + fmt(supply) + '</td><td class="n">' + fmt(ret) + '</td><td class="n">' + fmt(collect) + '</td></tr>';
+    db.payments.forEach(p => { if (!p.void && monthKey(p.date) === mk && p.method !== 'آجل') collect += num(p.amount); });
+    return '<tr><td>' + monthLabel(mk) + '</td><td class="n">' + reportMoneyHTML(sales, true) + '</td><td class="n">' + reportMoneyHTML(supply, true) + '</td><td class="n">' + reportMoneyHTML(ret, true) + '</td><td class="n">' + reportMoneyHTML(collect, true) + '</td></tr>';
   }).join('');
   const byCat = CATS.map(c => {
     const items = db.items.filter(i => i.cat === c);
     const val = items.reduce((a, i) => a + stockOf(i.id) * num(i.cost), 0);
-    return '<tr><td>' + c + '</td><td class="n">' + fmt(items.length) + '</td><td class="n">' + fmt(val) + '</td></tr>';
+    return '<tr><td>' + c + '</td><td class="n">' + fmt(items.length) + '</td><td class="n">' + reportMoneyHTML(val, true) + '</td></tr>';
   }).join('');
   const jOpen = activeJobs().filter(j => j.status === 'مفتوحة').length;
   const jRun = activeJobs().filter(j => j.status === 'جارية').length;
@@ -1467,7 +1631,7 @@ ROUTES.reports = function () {
   activeSales().forEach(s => s.lines.forEach(l => { top[l.itemId] = (top[l.itemId] || 0) + num(l.qty); }));
   const topRows = Object.keys(top).map(id => ({ id, q: top[id] })).sort((a, b) => b.q - a.q).slice(0, 10)
     .map(x => '<tr><td>' + esc((itemById(x.id) || {}).name || '—') + '</td><td class="n">' + fmt(x.q) + '</td></tr>').join('');
-  return head('التقارير', 'كل الأرقام بتتحسب لوحدها من الحركة المسجلة') +
+  return head('التقارير', 'كل الأرقام بتتحسب لوحدها من الحركة المسجلة') + reportMoneyControls() +
     '<div class="btnrow"><button class="btn btn-primary btn-block" data-act="print-reports">طباعة / حفظ PDF</button></div>' +
     incomeBreakdownHTML(sourcePeriodStats(months), 'الإيراد حسب المصدر • آخر 12 شهر') + creditReportCard(sourcePeriodStats(months)) +
     '<div class="card" style="padding:8px 10px"><h3 style="margin:6px 4px">آخر 12 شهر</h3>' +
@@ -1475,7 +1639,7 @@ ROUTES.reports = function () {
     '<div class="tiny muted" style="margin:6px 4px">المبيعات هنا مش منقوصة المرتجعات، والمرتجعات في عمود لوحدها.</div></div>' +
     '<div class="card" style="padding:8px 10px"><h3 style="margin:6px 4px">المخزون حسب التصنيف</h3>' +
     '<table class="tbl"><thead><tr><th>التصنيف</th><th class="n">عدد الأصناف</th><th class="n">قيمة بالتكلفة</th></tr></thead><tbody>' + byCat + '</tbody></table></div>' +
-    (suppliersOutstanding() > 0 ? '<div class="card tight"><div class="small muted">مستحق للموردين</div><div style="font-size:1.1rem;font-weight:800" class="num">' + money(suppliersOutstanding()) + '</div><div class="tiny muted">من فواتير المشتريات غير المسددة</div></div>' : '') +
+    (suppliersOutstanding() > 0 ? '<div class="card tight"><div class="small muted">مستحق للموردين</div><div style="font-size:1.1rem;font-weight:800" class="num">' + reportMoneyHTML(suppliersOutstanding()) + '</div><div class="tiny muted">من فواتير المشتريات غير المسددة</div></div>' : '') +
     '<div class="card" style="padding:8px 10px"><h3 style="margin:6px 4px">المهام</h3>' +
     '<table class="tbl"><tbody><tr><td>مفتوحة</td><td class="n">' + fmt(jOpen) + '</td></tr><tr><td>جارية</td><td class="n">' + fmt(jRun) + '</td></tr><tr><td>خلصت</td><td class="n">' + fmt(jDone) + '</td></tr></tbody></table></div>' +
     '<div class="card" style="padding:8px 10px"><h3 style="margin:6px 4px">أكتر 10 أصناف مبيعاً</h3>' +
@@ -1505,22 +1669,64 @@ ROUTES.backup = function () {
     '<div class="card"><h3>ملاحظات</h3><div class="small">الملف بيحتوي كل السجلات: أصناف، عملاء، فواتير، مهام، مدفوعات، مرتجعات، أعطال، مصاريف. احفظه في درايف أو واتساب لنفسك. الاسترجاع بيستبدل بيانات البرنامج باللي في الملف، فاعمله على جهاز فاضي أو بعد ما تاخد نسخة من الحالي.</div></div>';
 };
 function exportBackup() {
-  const data = JSON.stringify(db, null, 1);
-  const stamp = todayISO();
-  const blob = new Blob([data], { type: 'application/json' });
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob);
-  a.download = 'almagd-backup-' + stamp + '.json';
-  document.body.appendChild(a);
-  a.click();
-  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1500);
-  db.settings.lastBackup = stamp;
-  saveDB();
+  try { writeBackupFile(); }
+  catch (e) { return toast('ما قدرناش ننزّل النسخة. جرب تاني.', true); }
   toast('نزل ملف النسخة. احفظه بره التليفون');
   setTimeout(render, 400);
 }
 
 /* ============ SETTINGS ============ */
+/* ============ RESET DATA ============ */
+const RESET = { name: '', ready: false };
+const RESET_COLLS = ['items', 'supplies', 'customers', 'devices', 'sales', 'payments', 'returns', 'jobs', 'expenses', 'appointments', 'warranties', 'intakes', 'quotes', 'purchases', 'contracts'];
+function resetCounts() {
+  const c = db.counters || {};
+  return [['أصناف', 'items'], ['عملاء', 'customers'], ['أجهزة', 'devices'], ['مهام', 'jobs'], ['فواتير', 'sales'], ['مدفوعات', 'payments'], ['عروض أسعار', 'quotes'], ['مشتريات', 'purchases'], ['مرتجعات', 'returns'], ['مصاريف', 'expenses']]
+    .map(([label, k]) => [label, (db[k] || []).length]);
+}
+function backupFileName() { return 'almagd-backup-' + todayISO() + '.json'; }
+function writeBackupFile() {
+  const data = JSON.stringify(db, null, 1);
+  if (!data || data.length < 40) throw new Error('empty');
+  const parsed = JSON.parse(data);
+  if (!parsed || typeof parsed !== 'object' || !parsed.settings) throw new Error('invalid');
+  const blob = new Blob([data], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  if (!url) throw new Error('no-url');
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = backupFileName();
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => { URL.revokeObjectURL(url); a.remove(); }, 1500);
+  db.settings.lastBackup = todayISO();
+  saveDB();
+  return a.download;
+}
+function resetWipeNow() {
+  RESET_COLLS.forEach(k => { db[k] = []; });
+  db.counters = { ...(db.counters || {}), job: 0, invoice: 0, purchase: 0, quote: 0 };
+  RESET.name = ''; RESET.ready = false;
+}
+ROUTES.reset = function () {
+  const syncOn = (() => { try { return !!syncCfg().enabled; } catch (e) { return false; } })();
+  const list = resetCounts().map(([label, n]) => '<dt>' + label + '</dt><dd class="num">' + fmt(n) + '</dd>').join('');
+  return '<button class="backlink" data-act="go" data-href="#/settings">‹ الإعدادات</button>' +
+    head('تصفير البيانات', 'يبدأ من جديد ويسيب إعداداتك') +
+    '<div class="danger-box">ده بيمسح كل شغل البرنامج من الجهاز ده. مفيش رجوع إلا من نسخة احتياطية، عشان كده البرنامج بينزّل نسخة الأول قبل أي مسح.</div>' +
+    '<div class="card tight"><div class="dl">' + list + '</div></div>' +
+    '<div class="card tight"><h3>اللي هيتمسح</h3><div class="small">العملاء، الأجهزة والماكينات، المهام، إيصالات الاستلام، الضمانات، المواعيد، العقود، الفواتير، المدفوعات، المرتجعات، عروض الأسعار، المشتريات، المخزون وحركاته، المصاريف.</div>' +
+    '<h3 style="margin-top:10px">اللي هيفضل زي ما هو</h3><div class="small">اسم النشاط، الاسم، التليفون، العنوان، الرقم الضريبي، اللوجو، كلمة سر التطبيق، البصمة المسجلة، إعداد إظهار المبالغ، ومكتبة الأعطال.</div>' +
+    '<h3 style="margin-top:10px">الأرقام</h3><div class="small">المهام والفواتير والمشتريات وعروض الأسعار هتبدأ من 1 من جديد.</div></div>' +
+    (syncOn ? '<div class="danger-box">المزامنة مفعّلة على الجهاز ده. لو صفّرت دلوقتي، أول ما المزامنة تشتغل هترجع البيانات من السحابة تاني. اقفل المزامنة من الإعدادات الأول، وبعدها صفّر.</div>'
+      : '') +
+    (RESET.ready
+      ? '<div class="info-box">نزلت النسخة: <bdi class="num">' + esc(RESET.name) + '</bdi><br>اتأكد إن الملف اتحفظ عندك (التنزيلات أو واتساب لنفسك) قبل المسح. لو مش لاقيه، اضغط إلغاء واعمل النسخة تاني.</div>' +
+        '<div class="btnrow"><button class="btn btn-danger btn-block" data-act="reset-wipe"' + (syncOn ? ' disabled' : '') + '>امسح البيانات دلوقتي</button></div>' +
+        '<div class="btnrow"><button class="btn btn-block" data-act="reset-cancel">إلغاء</button></div>'
+      : '<div class="btnrow"><button class="btn btn-primary btn-block" data-act="reset-backup">نزّل النسخة الاحتياطية وابدأ</button></div>');
+};
+
 ROUTES.settings = function () {
   const s = db.settings;
   return head('الإعدادات', 'الاسم والتليفون ثابتين في كل شاشة وكل فاتورة') +
@@ -1530,12 +1736,15 @@ ROUTES.settings = function () {
     '<div class="field"><label>التليفون</label><input name="phone" type="tel" inputmode="tel" value="' + esc(s.phone) + '"></div></div>' +
     '<div class="field"><label>العنوان (يظهر في الفاتورة لو كتبته)</label><input name="address" value="' + esc(s.address) + '"></div>' +
     '<div class="field"><label>الرقم الضريبي (اختياري)</label><input name="taxNo" value="' + esc(s.taxNo) + '"></div>' +
-    '<div class="field"><label for="home-money-visibility">المبالغ على الرئيسية</label><select id="home-money-visibility" name="homeMoneyVisibility"><option value="masked"' + (s.homeMoneyAlwaysVisible !== true ? ' selected' : '') + '>مخفية افتراضيًا</option><option value="visible"' + (s.homeMoneyAlwaysVisible === true ? ' selected' : '') + '>ظاهرة دايمًا</option></select><div class="hint tiny muted">ده للرئيسية بس. مبالغ الفواتير والمهام والعروض والتقارير بتفضل ظاهرة.</div></div>' +
     '<div class="field"><label>اللوجو (اختياري)</label><input type="file" accept="image/*" id="logofile" data-change="logo">' +
     (s.logo ? '<div style="margin-top:8px"><img src="' + s.logo + '" alt="logo" style="height:64px;border-radius:8px"><button type="button" class="btn btn-sm btn-danger" data-act="logo-del" style="margin-right:8px">حذف اللوجو</button></div>' : '') +
     '</div>' +
     '</div><div class="btnrow"><button class="btn btn-primary btn-block" type="submit"> حفظ الإعدادات</button></div></form>' +
-    lockSettingsHTML() + '<div class="card"><h3>عن البرنامج</h3><div class="small muted">نسخة أولى للتجربة — المجد جروب للحلول المكتبية. البيانات على الجهاز ده. الأرقام في كل الشاشات بالإنجليزي.</div></div>';
+    moneySettingsHTML() + lockSettingsHTML() + '<div class="card tight"><h3>تصفير البيانات</h3><div class="small muted">يمسح الشغل كله ويبدأ من جديد، ويسيب الإعدادات والقفل. بينزّل نسخة احتياطية الأول.</div><div class="btnrow"><button type="button" class="btn btn-danger btn-block" data-act="go" data-href="#/reset">تصفير البيانات</button></div></div>' + '<div class="card"><h3>عن البرنامج</h3><div class="small muted">نسخة أولى للتجربة — المجد جروب للحلول المكتبية. البيانات على الجهاز ده. الأرقام في كل الشاشات بالإنجليزي.</div></div>';
+};
+
+ROUTES.settings.after = function (r) {
+  if (qVal(r.q, 'lock') === '1') document.querySelector('[data-form=lock-settings]')?.scrollIntoView({block:'start'});
 };
 
 /* ============ MORE ============ */
@@ -1568,7 +1777,8 @@ ROUTES.more = function () {
     ['', 'إيصالات الاستلام', '#/intakes', db.intakes.length + ' إيصال'],
     ['', 'فواتير المشتريات', '#/purchases', suppliersOutstanding() > 0 ? 'مستحق ' + money(suppliersOutstanding()) : 'كلها مسددة'],
     ['', 'الآجل', '#/credit', fmt(outstandingCredit().length) + ' فاتورة أو مهمة عليها باقي'],
-    ['', 'المدفوعات', '#/payments', money(db.payments.reduce((a, p) => a + num(p.amount), 0))],
+    ['', 'سجل الصيانة', '#/maint', 'بحث بالعميل أو السيريال'],
+    ['', 'المدفوعات', '#/payments', money(activePayments().reduce((a, p) => a + num(p.amount), 0))],
     ['', 'المرتجعات', '#/returns', db.returns.length + ' مرتجع'],
     ['', 'المصاريف', '#/expenses', money(db.expenses.reduce((a, e) => a + num(e.amount), 0))],
     ['', 'الأرباح', '#/profit', 'ربح الشهر والهامش'],
@@ -1658,7 +1868,7 @@ async function storeNewAppointment(a) {
   if (!a.jobNo && !a.jobId && !existing) {
     const nn = syncNumbersOn() ? await takeNo('job') : takeNoLocal('job');
     if (apptById(a.id)) return true;
-    j = markTemp({ id: uid(), no: nn.no, appointmentId: a.id, date: a.date, visitTime: a.time || '', type: a.type, customerId: a.customerId || '', site: a.place || '', model: a.model || '', serial: a.serial || '', desc: a.what, note: a.note || '', status: 'مفتوحة', labor: 0, parts: [], blackMeter: '', colorMeter: '', nextNeed: '', void: false, createdAt: a.createdAt }, nn);
+    j = markTemp({ id: uid(), no: nn.no, appointmentId: a.id, date: a.date, visitTime: a.time || '', type: a.type, customerId: a.customerId || '', deviceId: deviceForRecord(a)?.id || '', site: a.place || '', model: a.model || '', serial: a.serial || '', desc: a.what, note: a.note || '', status: 'مفتوحة', labor: 0, parts: [], blackMeter: '', colorMeter: '', nextNeed: '', void: false, createdAt: a.createdAt }, nn);
     a.jobId = j.id;
     a.jobNo = j.no;
     db.jobs.push(j);
@@ -1931,7 +2141,7 @@ function readingsCard(w) {
 function purchaseById(id) { return db.purchases.find(p => p.id === id) || null; }
 function purchaseTotal(p) { return (p.lines || []).reduce((a, l) => a + num(l.qty) * num(l.cost), 0); }
 function purchasePaid(p) {
-  const extra = (p.payments || []).reduce((a, x) => a + num(x.amount), 0);
+  const extra = (p.payments || []).filter(x => !x.void).reduce((a, x) => a + num(x.amount), 0);
   return num(p.paid) + extra;
 }
 function purchaseDue(p) { return purchaseTotal(p) - purchasePaid(p); }
@@ -1985,7 +2195,7 @@ ROUTES.purchase = function (r) {
     const it = itemById(l.itemId) || { name: 'صنف محذوف', code: '' };
     return '<tr><td class="num">' + (i + 1) + '</td><td>' + esc(it.name) + '</td><td class="n">' + fmt(l.qty) + '</td><td class="n">' + fmt(l.cost) + '</td><td class="n">' + fmt(num(l.qty) * num(l.cost)) + '</td></tr>';
   }).join('');
-  const pays = (p.payments || []).map(x => '<tr><td class="num">' + fmtDate(x.date) + '</td><td>' + esc(x.method || '') + '</td><td class="n">' + fmt(x.amount) + '</td></tr>').join('');
+  const pays = (p.payments || []).map((x, i) => '<tr' + (x.void ? ' style="opacity:.55"' : '') + '><td class="num">' + fmtDate(x.date) + '</td><td>' + esc(x.method || '') + (x.void ? ' <span class="chip chip-danger">ملغي</span>' : '') + '</td><td class="n">' + fmt(x.amount) + '</td><td class="n">' + (x.void ? '<button class="btn btn-sm" data-act="purchpay-restore" data-id="' + esc(p.id) + '" data-i="' + i + '">إرجاع</button>' : '<button class="btn btn-sm btn-danger" data-act="purchpay-void" data-id="' + esc(p.id) + '" data-i="' + i + '">حذف</button>') + '</td></tr>').join('');
   return '<button class="backlink" data-act="go" data-href="#/purchases">‹ كل المشتريات</button>' +
     head('مشتريات <span class="num">' + esc(p.no) + '</span>' + (p.void ? ' <span class="chip chip-danger">ملغية</span>' : ''),
       esc(p.supplier || 'بدون مورد') + ' • <span class="num">' + fmtDate(p.date) + '</span>') +
@@ -2193,9 +2403,9 @@ ROUTES.quotes = function () {
     return '<button class="row-item" data-act="go" data-href="#/quote/' + q.id + '">' +
       '<div class="grow"><div class="name">' + esc(q.no) + ' • ' + esc(custName(q.customerId)) + '</div>' +
       '<div class="meta"><span class="num">' + fmtDate(q.date) + '</span>' + (q.status === 'مفتوح' ? ' • من <span class="num">' + fmt(age) + '</span> يوم' : '') + (q.convertedTo ? ' • اتحول لـ ' + esc(q.convertedTo) : '') + '</div></div>' +
-      '<div class="end"><div class="big num">' + money(quoteTotal(q)) + '</div></div>' + st + '</button>';
+      '<div class="end"><div class="big num">' + reportMoneyHTML(quoteTotal(q)) + '</div></div>' + st + '</button>';
   }).join('');
-  return head('عروض الأسعار', open.length + ' عرض مستني رد') +
+  return head('عروض الأسعار', open.length + ' عرض مستني رد') + reportMoneyControls() +
     '<div class="pill-list">' +
     [['', 'الكل'], ['open', 'مستني رد (' + fmt(open.length) + ')'], ['accepted', 'مقبول'], ['rejected', 'مرفوض']]
       .map(p => '<button class="' + (f === p[0] ? 'on' : '') + '" data-act="quote-filter" data-f="' + p[0] + '">' + p[1] + '</button>').join('') + '</div>' +
@@ -2280,7 +2490,7 @@ async function quoteToSale(q) {
 async function quoteToJob(q) {
   const nn = syncNumbersOn() ? await takeNo('job') : takeNoLocal('job');
   const no = nn.no;
-  const job = { id: uid(), no, date: todayISO(), type: 'صيانة طابعة', customerId: q.customerId, site: q.site || '', model: '', serial: '', desc: 'من عرض سعر ' + q.no, status: 'مفتوحة', labor: 0, note: q.note || '', parts: q.lines.map(l => ({ itemId: l.itemId, qty: num(l.qty), price: num(l.price), unitCost: recordedItemCost(l.itemId) })), blackMeter: '', colorMeter: '', void: false, createdAt: new Date().toISOString() };
+  const job = { id: uid(), no, date: todayISO(), type: 'صيانة طابعة', customerId: q.customerId, deviceId: '', site: q.site || '', model: '', serial: '', desc: 'من عرض سعر ' + q.no, status: 'مفتوحة', labor: 0, note: q.note || '', parts: q.lines.map(l => ({ itemId: l.itemId, qty: num(l.qty), price: num(l.price), unitCost: recordedItemCost(l.itemId) })), blackMeter: '', colorMeter: '', void: false, createdAt: new Date().toISOString() };
   if (hasDocumentDiscount(q)) job.discount = { mode: 'amount', value: cashRound(jobSubtotal(job) - quoteTotal(q)) };
   db.jobs.push(markTemp(job, nn));
   q.status = 'مقبول'; q.convertedTo = no;
@@ -2392,12 +2602,73 @@ function saveContract() {
 /* ============ CUSTOMER DEVICES ============ */
 function deviceById(id) { return db.devices.find(d => d.id === id) || null; }
 function devicesOf(customerId) { return db.devices.filter(d => d.customerId === customerId); }
+function deviceSerial(serial) { return String(serial || '').trim().normalize('NFC').toUpperCase(); }
+function uniqueCustomerDevice(customerId, serial) {
+  const key = deviceSerial(serial);
+  if (!customerId || !key) return null;
+  const matched = devicesOf(customerId).filter(d => deviceSerial(d.serial) === key);
+  return matched.length === 1 ? matched[0] : null;
+}
+function deviceForRecord(rec) {
+  if (!rec || !rec.customerId) return null;
+  if (Object.prototype.hasOwnProperty.call(rec, 'deviceId')) {
+    const d = rec.deviceId ? deviceById(rec.deviceId) : null;
+    return d && d.customerId === rec.customerId ? d : null;
+  }
+  return uniqueCustomerDevice(rec.customerId, rec.serial);
+}
+function recordOnDevice(rec, dev) {
+  if (!rec || rec.customerId !== dev.customerId) return false;
+  if (rec.deviceId === dev.id) return true;
+  const extras = rec.moreMachines || [];
+  if (extras.some(m => m.deviceId === dev.id)) return true;
+  if (Object.prototype.hasOwnProperty.call(rec, 'deviceId')) return false;
+  const key = deviceSerial(dev.serial);
+  if (key && extras.some(m => !m.deviceId && deviceSerial(m.serial) === key)) return true;
+  const u = uniqueCustomerDevice(rec.customerId, rec.serial);
+  return !!u && u.id === dev.id;
+}
+function machineOf(rec, devId) {
+  if (!rec) return null;
+  if (rec.deviceId === devId) return { deviceId: devId, model: rec.model, serial: rec.serial, blackMeter: rec.blackMeter, colorMeter: rec.colorMeter };
+  return (rec.moreMachines || []).find(m => m.deviceId === devId) || null;
+}
+function operatorHTML(m) {
+  const nm = String(m.responsible || '').trim();
+  const ph = String(m.responsiblePhone || '').trim();
+  if (!nm && !ph) return '<span class="muted">—</span>';
+  return esc(nm || '') + (ph ? ' <a class="small num" href="tel:' + esc(ph) + '">' + esc(ph) + '</a>' : '');
+}
+function machineTitleText(m) {
+  const dv = m.deviceId ? deviceById(m.deviceId) : null;
+  return dv ? (dv.device || 'جهاز') : (m.model || 'جهاز');
+}
+function machineNameHTML(m) {
+  const dv = m.deviceId ? deviceById(m.deviceId) : null;
+  const txt = [m.model || 'جهاز', m.serial ? 'سيريال ' + m.serial : ''].filter(Boolean).join(' • ');
+  return dv ? '<button class="btn btn-sm" data-act="go" data-href="#/device/' + esc(dv.id) + '">' + esc(txt) + '</button>' : esc(txt);
+}
+function machineLineHTML(m, n) {
+  const dv = m.deviceId ? deviceById(m.deviceId) : null;
+  const txt = 'ماكينة ' + n + ': ' + [m.model, m.serial ? 'سيريال ' + m.serial : ''].filter(Boolean).join(' • ');
+  return dv ? '<button class="btn btn-sm" data-act="go" data-href="#/device/' + esc(dv.id) + '">' + esc(txt) + '</button>' : esc(txt);
+}
 function deviceHistory(dev) {
-  const serial = String(dev.serial || '').trim().toUpperCase();
-  const jobs = serial ? db.jobs.filter(j => String(j.serial || '').trim().toUpperCase() === serial) : [];
-  const intakes = serial ? db.intakes.filter(x => String(x.serial || '').trim().toUpperCase() === serial) : [];
-  const warranties = serial ? db.warranties.filter(w => String(w.serial || '').trim().toUpperCase() === serial) : [];
-  return { jobs, intakes, warranties };
+  const on = rec => recordOnDevice(rec, dev);
+  return {jobs:db.jobs.filter(on),intakes:db.intakes.filter(on),warranties:db.warranties.filter(on)};
+}
+function deviceDisplay(d) {
+  return [d.device || 'جهاز', d.model && d.model !== d.device ? d.model : '', d.serial ? 'سيريال ' + d.serial : ''].filter(Boolean).join(' • ');
+}
+function deviceOptionLabel(d) {
+  return [d.device || 'جهاز', d.serial || d.model || ''].filter(Boolean).join(' • ');
+}
+function setJobDevice(draft, id) {
+  const d = deviceById(id);
+  if (!d || d.customerId !== draft.customerId) { draft.deviceId = ''; return; }
+  draft.deviceId = d.id;
+  draft.model = d.model || d.device || '';
+  draft.serial = d.serial || '';
 }
 ROUTES.devices = function (r) {
   const cid = r.arg || '';
@@ -2417,7 +2688,10 @@ ROUTES.device = function (r) {
   const d = deviceById(r.arg);
   if (!d) return head('الجهاز مش موجود') + '<div class="card">' + emptyBox('الجهاز ده مش موجود') + '</div>';
   const h = deviceHistory(d);
-  const jobRows = h.jobs.sort((a, b) => String(b.date).localeCompare(String(a.date))).map(j => '<button class="row-item" data-act="go" data-href="#/job/' + j.no + '"><div class="grow"><div class="name">' + esc(j.no) + ' • ' + esc(j.type) + '</div><div class="meta"><span class="num">' + fmtDate(j.date) + '</span> • ' + esc(j.status) + (num(j.blackMeter) ? ' • عداد أسود <span class="num">' + fmt(j.blackMeter) + '</span>' : '') + '</div></div><span class="chev">‹</span></button>').join('');
+  const jobRows = h.jobs.sort((a, b) => String(b.date).localeCompare(String(a.date))).map(j => {
+    const mm = machineOf(j, d.id) || {};
+    return '<button class="row-item" data-act="go" data-href="#/job/' + j.no + '"><div class="grow"><div class="name">' + esc(j.no) + ' • ' + esc(j.type) + '</div><div class="meta"><span class="num">' + fmtDate(j.date) + '</span> • ' + esc(j.status) + (mm.blackMeter !== '' && mm.blackMeter != null ? ' • عداد أسود <span class="num">' + fmt(mm.blackMeter) + '</span>' : '') + (mm.colorMeter !== '' && mm.colorMeter != null ? ' • عداد ألوان <span class="num">' + fmt(mm.colorMeter) + '</span>' : '') + (j.void ? ' • ملغي' : '') + '</div></div><span class="chev">‹</span></button>';
+  }).join('');
   const inRows = h.intakes.sort((a, b) => String(b.date).localeCompare(String(a.date))).map(x => '<button class="row-item" data-act="go" data-href="#/intake/' + x.id + '"><div class="grow"><div class="name">' + esc(x.no) + '</div><div class="meta"><span class="num">' + fmtDate(x.date) + '</span> • ' + esc((x.condition || '').slice(0, 40)) + '</div></div><span class="chev">‹</span></button>').join('');
   const wRows = h.warranties.map(w => { const i = warrantyInfo(w); return '<button class="row-item" data-act="go" data-href="#/warranty/' + w.id + '"><div class="grow"><div class="name">ضمان لحد <span class="num">' + fmtDate(i.end) + '</span></div><div class="meta">' + esc(i.label) + '</div></div><span class="chev">‹</span></button>'; }).join('');
   return '<button class="backlink" data-act="go" data-href="#/customer/' + d.customerId + '">‹ ' + esc(custName(d.customerId)) + '</button>' +
@@ -2429,10 +2703,11 @@ ROUTES.device = function (r) {
     (d.serial ? '<dt>السيريال</dt><dd class="num">' + esc(d.serial) + '</dd>' : '') +
     (d.note ? '<dt>ملاحظات</dt><dd>' + esc(d.note) + '</dd>' : '') +
     '</div></div>' +
-    '<div class="section">المهام على الجهاز</div>' + (jobRows ? '<div class="rows">' + jobRows + '</div>' : '<div class="small muted">مفيش مهام بسيريال الجهاز ده</div>') +
+    '<div class="btnrow"><button class="btn btn-primary btn-block" data-act="go" data-href="#/job/new?device=' + encodeURIComponent(d.id) + '">+ مهمة للجهاز ده</button></div>' +
+    '<div class="section">المهام على الجهاز</div>' + (jobRows ? '<div class="rows">' + jobRows + '</div>' : '<div class="small muted">مفيش مهام مرتبطة بالجهاز ده</div>') +
     '<div class="section">إيصالات الاستلام</div>' + (inRows ? '<div class="rows">' + inRows + '</div>' : '<div class="small muted">مفيش</div>') +
     '<div class="section">الضمان</div>' + (wRows ? '<div class="rows">' + wRows + '</div>' : '<div class="small muted">مفيش ضمان مسجل</div>') +
-    '<div class="btnrow"><button class="btn" data-act="go" data-href="#/device/' + d.id + '/edit">تعديل</button></div>';
+    '<div class="btnrow"><button class="btn" data-act="go" data-href="#/device/' + d.id + '/edit">تعديل</button><button class="btn" data-act="go" data-href="#/maint/device/' + d.id + '">سجل صيانة</button></div>';
 };
 function deviceFormHTML() {
   const d = draft;
@@ -2446,23 +2721,133 @@ function deviceFormHTML() {
     '<div class="field"><label>السيريال</label><input value="' + esc(d.serial) + '" data-live="device-head" data-f="serial"></div></div>' +
     '<div class="field"><label>تاريخ التركيب</label><input type="date" value="' + esc(d.installDate) + '" data-live="device-head" data-f="installDate"></div>' +
     '<div class="field"><label>ملاحظات</label><input value="' + esc(d.note) + '" data-live="device-head" data-f="note"></div>' +
-    '<div class="tiny muted">المهام وإيصالات الاستلام والضمان بتتربط بالجهاز عن طريق السيريال.</div>' +
+    '<div class="tiny muted">اختار الجهاز من شاشة المهمة عشان تفضل مرتبطة بيه. المهام القديمة تظهر تلقائيًا لو السيريال يطابق جهاز واحد لنفس العميل.</div>' +
     '</div>' +
     '<div class="btnrow"><button class="btn btn-primary btn-block" data-act="device-save">حفظ الجهاز</button></div>';
 }
 function saveDevice() {
   if (!draft) return;
   const d = draft;
-  if (!d.customerId) return toast('اختار العميل', true);
+  const before = d.editId ? deviceById(d.editId) : null;
+  if (d.editId && !before) return toast('الجهاز مش موجود', true);
+  if (!custById(d.customerId)) return toast('اختار العميل', true);
   if (!String(d.device).trim()) return toast('اكتب اسم الجهاز', true);
-  if (d.editId) {
-    Object.assign(deviceById(d.editId), { customerId: d.customerId, device: d.device.trim(), model: d.model.trim(), serial: d.serial.trim(), installDate: d.installDate, note: d.note.trim() });
-    saveDB(); draft = null; toast('اتعدل الجهاز'); go('#/device/' + d.editId); return;
+  const key = deviceSerial(d.serial);
+  if (key && !(before && before.customerId === d.customerId && deviceSerial(before.serial) === key) && devicesOf(d.customerId).some(x => x.id !== d.editId && deviceSerial(x.serial) === key)) return toast('السيريال ده مسجل لجهاز تاني لنفس العميل', true);
+  const change = { customerId:d.customerId,device:d.device.trim(),model:String(d.model || '').trim(),serial:String(d.serial || '').trim(),installDate:d.installDate,note:String(d.note || '').trim() };
+  if (before) {
+    const moved = before.customerId !== d.customerId;
+    const reserial = deviceSerial(before.serial) !== key;
+    const h = moved || reserial ? deviceHistory(before) : null;
+    const stable = h ? [...h.jobs,...h.intakes,...h.warranties] : [];
+    if (moved && stable.length) return toast('الجهاز ليه تاريخ عند العميل ده. سجل جهاز جديد للعميل التاني.', true);
+    const old = {...before};
+    const upgraded = stable.filter(x => !Object.prototype.hasOwnProperty.call(x,'deviceId'));
+    upgraded.forEach(x => { x.deviceId = before.id; });
+    Object.assign(before, change);
+    if (!saveDB()) { Object.assign(before,old); upgraded.forEach(x => { delete x.deviceId; }); return; }
+    draft = null; toast('اتعدل الجهاز'); go('#/device/' + before.id); return;
   }
-  const dev = { id: uid(), customerId: d.customerId, device: d.device.trim(), model: d.model.trim(), serial: d.serial.trim(), installDate: d.installDate, note: d.note.trim(), createdAt: new Date().toISOString() };
+  const dev = {id:uid(),...change,createdAt:new Date().toISOString()};
   db.devices.push(dev);
-  saveDB(); draft = null; toast('اتحفظ الجهاز'); go('#/device/' + dev.id);
+  if (!saveDB()) { db.devices.pop(); return; }
+  draft = null; toast('اتحفظ الجهاز'); go('#/device/' + dev.id);
 }
+
+/* ============ MAINTENANCE REPORT ============ */
+function maintRange(q) {
+  const p = qVal(q, 'p') || 'year';
+  const today = todayISO();
+  if (p === 'month') return { period: 'month', from: today.slice(0, 7) + '-01', to: today };
+  if (p === 'all') return { period: 'all', from: '', to: '9999-12-31' };
+  if (p === 'range') { const f = qVal(q, 'from') || '', t = qVal(q, 'to') || ''; return { period: 'range', from: f, to: t || '9999-12-31' }; }
+  return { period: 'year', from: today.slice(0, 4) + '-01-01', to: today };
+}
+function maintPeriodLabel(range) {
+  if (range.period === 'month') return 'شهر ' + monthLabel(monthKey(range.from));
+  if (range.period === 'year') return 'سنة ' + range.from.slice(0, 4);
+  if (range.period === 'range') return 'من ' + (range.from || 'البداية') + ' إلى ' + (range.to === '9999-12-31' ? 'اليوم' : range.to);
+  return 'كل الفترات';
+}
+function maintMachineMatches(m, dev) {
+  if (!dev) return true;
+  if (m.deviceId === dev.id) return true;
+  return !m.deviceId && deviceSerial(m.serial) && deviceSerial(m.serial) === deviceSerial(dev.serial);
+}
+function maintVisits(customerId, dev, range) {
+  return db.jobs.filter(j => !j.void && j.customerId === customerId && String(j.date) >= (range.from || '') && String(j.date) <= range.to)
+    .sort((a, b) => String(b.date).localeCompare(String(a.date)))
+    .map(j => ({ job: j, machines: jobMachines(j).filter(m => maintMachineMatches(m, dev)) }))
+    .filter(v => v.machines.length);
+}
+function maintPartsText(m) {
+  return (m.parts || []).map(p => (p.itemId ? ((itemById(p.itemId) || {}).name || 'قطعة') : (p.name || 'قطعة')) + ' × ' + fmt(p.qty)).join(' • ');
+}
+function maintMeters(m) {
+  return [m.blackMeter !== '' && m.blackMeter != null ? 'أسود ' + fmt(m.blackMeter) : '', m.colorMeter !== '' && m.colorMeter != null && num(m.colorMeter) ? 'ألوان ' + fmt(m.colorMeter) : ''].filter(Boolean).join(' • ');
+}
+function maintVisitHTML(v) {
+  const j = v.job;
+  return '<div class="card tight" style="margin-bottom:10px">' +
+    '<div style="display:flex;justify-content:space-between;gap:8px"><b class="num">' + fmtDate(j.date) + '</b><span class="small muted">' + esc(j.no) + '</span></div>' +
+    (j.desc ? '<div class="small" style="margin-top:2px">' + esc(j.desc) + '</div>' : '') +
+    v.machines.map(m => '<div class="small" style="margin-top:6px;border-top:1px dashed var(--line);padding-top:6px">' +
+      '<div><b>' + esc(machineTitleText(m)) + '</b>' + (m.serial ? ' • سيريال <span class="num">' + esc(m.serial) + '</span>' : '') + '</div>' +
+      (maintMeters(m) ? '<div class="muted">عدادات: <span class="num">' + esc(maintMeters(m)) + '</span></div>' : '') +
+      (maintPartsText(m) ? '<div class="muted">قطع: ' + esc(maintPartsText(m)) + '</div>' : '') +
+      '</div>').join('') +
+    '</div>';
+}
+function maintHTML(customerId, dev, range, base) {
+  const cust = custById(customerId) || { name: '—' };
+  const visits = maintVisits(customerId, dev, range);
+  const pills = [['month', 'الشهر ده'], ['year', 'السنة دي'], ['all', 'الكل'], ['range', 'فترة محددة']]
+    .map(([p, label]) => '<button class="' + (range.period === p ? 'on' : '') + '" data-act="go" data-href="' + base + '?p=' + p + '">' + label + '</button>').join('');
+  return '<button class="backlink" data-act="go" data-href="' + (dev ? '#/device/' + dev.id : '#/customer/' + customerId) + '">‹ رجوع</button>' +
+    head(dev ? 'سجل صيانة ' + esc(dev.device || 'جهاز') : 'سجل صيانة ' + esc(cust.name), (dev ? esc(cust.name) + ' • ' : '<span class="num">' + esc(cust.phone || '') + '</span> • ') + esc(maintPeriodLabel(range))) +
+    '<div class="pill-list">' + pills + '</div>' +
+    (range.period === 'range' ? '<form class="card tight" data-form="maint-range" data-base="' + esc(base) + '"><div class="grid2"><div class="field"><label>من تاريخ</label><input type="date" name="from" value="' + esc(range.from) + '"></div><div class="field"><label>إلى تاريخ</label><input type="date" name="to" value="' + esc(range.to === '9999-12-31' ? '' : range.to) + '"></div></div><button class="btn btn-sm" type="submit">اعرض الفترة</button></form>' : '') +
+    '<div class="section">الزيارات</div>' +
+    (visits.length ? visits.map(maintVisitHTML).join('') : emptyBox('مفيش زيارات في الفترة دي')) +
+    (visits.length ? '<div class="btnrow"><button class="btn btn-primary btn-block" data-act="print-maint">طباعة / PDF</button></div>' : '');
+}
+function maintDocHTML(customerId, dev, range) {
+  const cust = custById(customerId) || { name: '—' };
+  const visits = maintVisits(customerId, dev, range);
+  const rows = visits.map(v => {
+    const j = v.job;
+    return '<tr><td class="num" style="white-space:nowrap">' + fmtDate(j.date) + '</td><td>' +
+      v.machines.map(m => '<div><b>' + esc(machineTitleText(m)) + '</b>' + (m.serial ? ' • ' + esc(m.serial) : '') + (maintMeters(m) ? ' • عداد <span class="num">' + esc(maintMeters(m)) + '</span>' : '') + '</div>').join('') +
+      '</td><td>' + esc(j.desc || '—') + '</td><td>' + (v.machines.map(m => maintPartsText(m)).filter(Boolean).join(' • ') || '—') + '</td></tr>';
+  }).join('');
+  return '<div class="inv">' + docHead('سجل صيانة — ' + esc(dev ? (dev.device || 'جهاز') : cust.name), esc(maintPeriodLabel(range))) +
+    '<div class="meta"><div><b>العميل:</b> ' + esc(cust.name) + '</div><div><b>التليفون:</b> <span class="num">' + esc(cust.phone || '—') + '</span></div></div>' +
+    (dev ? '<div class="meta"><div><b>الجهاز:</b> ' + esc(dev.model || dev.device || '') + (dev.serial ? ' • سيريال <span class="num">' + esc(dev.serial) + '</span>' : '') + '</div></div>' : '') +
+    (visits.length ? '<table><thead><tr><th style="width:22mm">التاريخ</th><th style="width:52mm">الماكينة</th><th>الشغل</th><th style="width:45mm">القطع</th></tr></thead><tbody>' + rows + '</tbody></table>' : '<div style="font-size:.9rem">مفيش زيارات في الفترة دي.</div>') +
+    '<div class="foot"><div>توقيع المستلم: ....................</div><div><span class="num">' + fmtDate(todayISO()) + '</span></div></div>' +
+    '<div class="thanks">شكراً لتعاملكم مع ' + esc(db.settings.biz) + '</div></div>';
+}
+function maintSearchHTML(q) {
+  const term = String(q || '').trim().toLowerCase();
+  const custs = term ? db.customers.filter(c => (c.name + ' ' + (c.phone || '')).toLowerCase().includes(term)) : [];
+  const devs = term ? db.devices.filter(d => (d.serial + ' ' + (d.model || '') + ' ' + (d.device || '')).toLowerCase().includes(term)) : [];
+  const cRows = custs.slice(0, 20).map(c => '<button class="row-item" data-act="go" data-href="#/maint/customer/' + c.id + '?p=year"><div class="grow"><div class="name">' + esc(c.name) + '</div><div class="meta"><span class="num">' + esc(c.phone || '') + '</span> • ' + fmt(devicesOf(c.id).length) + ' جهاز</div></div><span class="chev">‹</span></button>').join('');
+  const dRows = devs.slice(0, 30).map(d => '<button class="row-item" data-act="go" data-href="#/maint/device/' + d.id + '?p=all"><div class="grow"><div class="name">' + esc(d.device || 'جهاز') + (d.model ? ' • ' + esc(d.model) : '') + '</div><div class="meta">' + esc(custName(d.customerId)) + (d.serial ? ' • سيريال <span class="num">' + esc(d.serial) + '</span>' : '') + '</div></div><span class="chev">‹</span></button>').join('');
+  return head('سجل الصيانة', 'ابحث باسم العميل أو بسيريال الماكينة') +
+    '<form class="card tight" data-form="maint-search"><div class="field"><label>بحث</label><input name="q" value="' + esc(q || '') + '" placeholder="اسم العميل أو سيريال الماكينة"></div><button class="btn btn-primary btn-block" type="submit">ابحث</button></form>' +
+    (term ? '<div class="section">العملاء</div>' + (cRows ? '<div class="rows">' + cRows + '</div>' : '<div class="small muted">مفيش عميل بالاسم ده</div>') +
+      '<div class="section">الأجهزة</div>' + (dRows ? '<div class="rows">' + dRows + '</div>' : '<div class="small muted">مفيش ماكينة بالسيريال ده</div>')
+      : '<div class="small muted" style="margin-top:10px">اكتب اسم العميل أو أول حروف السيريال، وافتح السجل على طول.</div>');
+}
+ROUTES.maint = function (r) {
+  if (!r.arg) return maintSearchHTML(qVal(r.q, 'q'));
+  const isDevice = r.arg === 'device';
+  const id = r.arg2;
+  const dev = isDevice ? deviceById(id) : null;
+  const customerId = isDevice ? (dev ? dev.customerId : '') : id;
+  if (!customerId || (!isDevice && !custById(customerId)) || (isDevice && !dev)) return head('السجل مش موجود') + '<div class="card">' + emptyBox('مفيش بيانات للعميل أو الجهاز ده') + '</div>';
+  return maintHTML(customerId, dev, maintRange(r.q), isDevice ? '#/maint/device/' + id : '#/maint/customer/' + id);
+};
 
 /* ============ SHARE (WhatsApp / share sheet) ============ */
 function waPhone(raw) {
@@ -2529,24 +2914,25 @@ function saleStats(s) {
 }
 function jobStats(j) {
   const gross = jobSubtotal(j), rev = cashRound(jobTotal(j));
-  const labour = num(j.labor), {cost,unknown,estimated} = sourceCosts(j.parts || []);
+  const transport = num(j.transport);
+  const labour = machinesLabor(j), {cost,unknown,estimated} = sourceCosts(jobMachines(j).reduce((a, m) => a.concat(m.parts || []), []));
   // Split the job-level discount proportionally; putting the rounding penny in parts makes the two sources sum to the job total.
   const labourRev = hasDocumentDiscount(j) && gross > 0 ? cashRound(rev * labour / gross) : cashRound(labour);
   const partsRev = cashRound(rev - labourRev);
-  return {rev,labourRev,partsRev,cost,unknown,estimated,profit:unknown ? null : cashRound(rev-cost)};
+  return {rev,labourRev,partsRev,cost,transport,unknown,estimated,profit:unknown ? null : cashRound(rev-cost-transport)};
 }
 function finishSourceTotals(s) {
-  for (const k of ['sales','returns','cogs','labourRev','partsRev','jobsCost','expenses','purchases','supply','collections','creditMethodTotal','supplierPaid']) s[k] = cashRound(s[k]);
+  for (const k of ['sales','returns','cogs','labourRev','partsRev','jobsCost','jobsTransport','expenses','purchases','supply','collections','creditMethodTotal','supplierPaid']) s[k] = cashRound(s[k]);
   s.netSales = cashRound(s.sales - s.returns);
   s.jobsRev = cashRound(s.labourRev + s.partsRev);
   s.revenue = cashRound(s.netSales + s.jobsRev);
   s.grossProfit = s.unknownLines ? null : cashRound(s.netSales - s.cogs);
   s.partsProfit = s.unknownParts ? null : cashRound(s.partsRev - s.jobsCost);
-  s.jobsProfit = s.partsProfit == null ? null : cashRound(s.labourRev + s.partsProfit);
+  s.jobsProfit = s.partsProfit == null ? null : cashRound(s.labourRev + s.partsProfit - s.jobsTransport);
   s.net = s.grossProfit == null || s.jobsProfit == null ? null : cashRound(s.grossProfit + s.jobsProfit - s.expenses);
   return s;
 }
-function reportTotalsBase() { return {sales:0,returns:0,cogs:0,labourRev:0,partsRev:0,jobsCost:0,expenses:0,purchases:0,supply:0,collections:0,creditMethodTotal:0,creditMethodRows:0,supplierPaid:0,unknownLines:0,unknownParts:0,estimatedCosts:0}; }
+function reportTotalsBase() { return {sales:0,returns:0,cogs:0,labourRev:0,partsRev:0,jobsCost:0,jobsTransport:0,expenses:0,purchases:0,supply:0,collections:0,creditMethodTotal:0,creditMethodRows:0,supplierPaid:0,unknownLines:0,unknownParts:0,estimatedCosts:0}; }
 function monthStats(mk) {
   const s = {...reportTotalsBase(),mk,supply:monthSupplyValue(mk),custDue:totalCustomerDue(),creditOutstanding:dueRowsTotal(outstandingCredit()),supDue:suppliersOutstanding()};
   activeSales().forEach(x => {
@@ -2556,15 +2942,16 @@ function monthStats(mk) {
   db.returns.forEach(r => { if (monthKey(r.date) === mk) s.returns += num(r.value); });
   activeJobs().forEach(j => {
     if (monthKey(j.date) !== mk) return;
-    const st = jobStats(j); s.labourRev += st.labourRev; s.partsRev += st.partsRev; s.jobsCost += st.cost; s.unknownParts += st.unknown; s.estimatedCosts += st.estimated;
+    const st = jobStats(j); s.labourRev += st.labourRev; s.partsRev += st.partsRev; s.jobsCost += st.cost; s.jobsTransport += st.transport; s.unknownParts += st.unknown; s.estimatedCosts += st.estimated;
   });
   db.expenses.forEach(e => { if (monthKey(e.date) === mk) s.expenses += num(e.amount); });
   db.purchases.forEach(p => {
     if (p.void) return;
     if (monthKey(p.date) === mk) { s.purchases += purchaseTotal(p); s.supplierPaid += num(p.paid); }
-    (p.payments || []).forEach(x => { if (monthKey(x.date) === mk) s.supplierPaid += num(x.amount); });
+    (p.payments || []).forEach(x => { if (!x.void && monthKey(x.date) === mk) s.supplierPaid += num(x.amount); });
   });
   db.payments.forEach(p => {
+    if (p.void) return;
     if (monthKey(p.date) !== mk) return;
     if (p.method === 'آجل') { s.creditMethodRows++; s.creditMethodTotal += num(p.amount); }
     else s.collections += num(p.amount);
@@ -2581,7 +2968,7 @@ function creditReportRows(s) {
     ...(s.creditMethodRows ? [['قيود قديمة بطريقة «آجل» (خارج التحصيل)',money(s.creditMethodTotal)]] : [])];
 }
 function creditReportCard(s) {
-  return '<section class="card tight" data-credit-report><h3>الآجل والتحصيل</h3>' + creditReportRows(s).map(([label,value]) => row2(label,value)).join('') +
+  return '<section class="card tight" data-credit-report><h3>الآجل والتحصيل</h3>' + creditReportRows(s).map(([label,value]) => row2(label,maskedMoneyHTML(value,homeMoneyIsVisible()))).join('') +
     '<div class="tiny muted">باقي الفواتير والمهام ده رصيد دلوقتي، مش تحصيل في الفترة. الإيراد والربح مش نفس الفلوس اللي اتقبضت.</div>' +
     '<div class="btnrow"><button class="btn btn-sm" data-act="go" data-href="#/credit">افتح كشف الآجل</button></div></section>';
 }
@@ -2598,7 +2985,7 @@ function incomeRows(s) {
     ['صافي بيع الأصناف بعد المرتجعات', money(s.netSales)],
     [s.unknownLines ? 'تكلفة المبيعات المعروفة فقط' : 'تكلفة الأصناف المباعة', money(s.cogs)],
     ['هامش بيع الأصناف', reportCash(s.grossProfit)],
-    ['إجمالي الإيراد', money(s.revenue)], ['المصاريف', money(s.expenses)], ['صافي الربح', reportCash(s.net)]
+    ['إجمالي الإيراد', money(s.revenue)], ['مواصلات المهام', money(s.jobsTransport)], ['المصاريف', money(s.expenses)], ['صافي الربح', reportCash(s.net)]
   ];
 }
 function sourceCostNotice(s) {
@@ -2609,7 +2996,7 @@ function sourceCostNotice(s) {
 function incomeBreakdownHTML(s, title) {
   const msg = sourceCostNotice(s);
   return '<section class="card tight" data-income-breakdown><h3>' + esc(title) + '</h3>' +
-    incomeRows(s).map(([label,value], i) => i === 9 ? '<div class="hr"></div>' + row2('<b>' + label + '</b>', '<b class="num">' + value + '</b>') : row2(label,'<span class="num">' + value + '</span>')).join('') +
+    incomeRows(s).map(([label,value], i) => i === 9 ? '<div class="hr"></div>' + row2('<b>' + label + '</b>', '<b class="num">' + maskedMoneyHTML(value,homeMoneyIsVisible()) + '</b>') : row2(label,'<span class="num">' + maskedMoneyHTML(value,homeMoneyIsVisible()) + '</span>')).join('') +
     (msg ? '<div class="note-box">' + esc(msg) + '</div>' : '') + '</section>';
 }
 function printIncomeTable(s) {
@@ -2645,36 +3032,36 @@ ROUTES.profit = function () {
   const months = lastMonths(6).map(m => '<button class="' + (m === mk ? 'on' : '') + '" data-act="profit-month" data-m="' + m + '">' + monthLabel(m) + '</button>').join('');
   const thin = thinMarginItems();
   const unknown = unknownCostItems();
-  return head('الربح الحقيقي', 'شهر ' + monthLabel(mk)) +
+  return head('الربح الحقيقي', 'شهر ' + monthLabel(mk)) + reportMoneyControls() +
     '<div class="pill-list">' + months + '</div>' +
     incomeBreakdownHTML(s, 'الإيراد حسب المصدر') + creditReportCard(s) +
     '<div class="btnrow"><button class="btn btn-primary" data-act="print-profit" data-m="' + mk + '">طباعة / حفظ PDF</button>' +
     '<button class="btn" data-act="go" data-href="#/month">تقرير آخر الشهر</button></div>' +
     '<div class="section">أصناف خسارة أو هامش ضعيف</div>' +
     (thin.length ? '<div class="rows">' + thin.map(x => '<button class="row-item" data-act="go" data-href="#/item/' + x.item.id + '"><div class="grow"><div class="name">' + esc(x.item.name) + '</div>' +
-      '<div class="meta">بيع <span class="num">' + money(x.item.price) + '</span> • تكلفة <span class="num">' + money(x.item.cost) + '</span> • ربح <span class="num">' + money(x.profit) + '</span></div></div>' +
-      '<span class="chip ' + (x.margin < 0 ? 'chip-danger' : 'chip-warn') + '">' + fmt(x.margin) + '%</span></button>').join('') + '</div>'
+      '<div class="meta">بيع <span class="num">' + reportMoneyHTML(x.item.price) + '</span> • تكلفة <span class="num">' + reportMoneyHTML(x.item.cost) + '</span> • ربح <span class="num">' + reportMoneyHTML(x.profit) + '</span></div></div>' +
+      '<span class="chip ' + (x.margin < 0 ? 'chip-danger' : 'chip-warn') + '">' + maskedMoneyHTML(fmt(x.margin) + '%',homeMoneyIsVisible()) + '</span></button>').join('') + '</div>'
       : '<div class="small muted">مفيش أصناف بالهامش ده.</div>') +
     '<div class="section">أصناف تكلفتها مش معروفة</div>' +
     (unknown.length ? '<div class="rows">' + unknown.slice(0, 10).map(i => '<button class="row-item" data-act="go" data-href="#/item/' + i.id + '"><div class="grow"><div class="name">' + esc(i.name) + '</div>' +
-      '<div class="meta">سعر البيع <span class="num">' + money(i.price) + '</span> • مفيش مشتريات مسجلة</div></div><span class="chip chip-mute">تكلفة غير معروفة</span></button>').join('') + '</div>'
+      '<div class="meta">سعر البيع <span class="num">' + reportMoneyHTML(i.price) + '</span> • مفيش مشتريات مسجلة</div></div><span class="chip chip-mute">تكلفة غير معروفة</span></button>').join('') + '</div>'
       : '<div class="small muted">كل الأصناف ليها تكلفة مسجلة.</div>');
 };
 ROUTES.month = function () {
   const mk = ROUTES.month.m || monthKey(todayISO());
   const s = monthStats(mk);
   const months = lastMonths(6).map(m => '<button class="' + (m === mk ? 'on' : '') + '" data-act="month-month" data-m="' + m + '">' + monthLabel(m) + '</button>').join('');
-  return head('تقرير آخر الشهر', monthLabel(mk)) +
+  return head('تقرير آخر الشهر', monthLabel(mk)) + reportMoneyControls() +
     '<div class="pill-list">' + months + '</div>' +
     incomeBreakdownHTML(s, 'الإيراد حسب المصدر') + creditReportCard(s) +
     '<div class="card"><div class="dl">' +
-    '<dt>المبيعات قبل المرتجعات</dt><dd class="num">' + money(s.sales) + '</dd>' +
-    '<dt>المرتجعات</dt><dd class="num">' + money(s.returns) + '</dd>' +
-    '<dt>المشتريات</dt><dd class="num">' + money(s.purchases) + '</dd>' +
-    '<dt>توريد وحركات مخزن</dt><dd class="num">' + money(s.supply) + '</dd>' +
-    '<dt>المدفوع للموردين</dt><dd class="num">' + money(s.supplierPaid) + '</dd>' +
-    '<dt>مستحق على العملاء (الآن)</dt><dd class="num">' + money(s.custDue) + '</dd>' +
-    '<dt>مستحق للموردين (الآن)</dt><dd class="num">' + money(s.supDue) + '</dd>' +
+    '<dt>المبيعات قبل المرتجعات</dt><dd class="num">' + reportMoneyHTML(s.sales) + '</dd>' +
+    '<dt>المرتجعات</dt><dd class="num">' + reportMoneyHTML(s.returns) + '</dd>' +
+    '<dt>المشتريات</dt><dd class="num">' + reportMoneyHTML(s.purchases) + '</dd>' +
+    '<dt>توريد وحركات مخزن</dt><dd class="num">' + reportMoneyHTML(s.supply) + '</dd>' +
+    '<dt>المدفوع للموردين</dt><dd class="num">' + reportMoneyHTML(s.supplierPaid) + '</dd>' +
+    '<dt>مستحق على العملاء (الآن)</dt><dd class="num">' + reportMoneyHTML(s.custDue) + '</dd>' +
+    '<dt>مستحق للموردين (الآن)</dt><dd class="num">' + reportMoneyHTML(s.supDue) + '</dd>' +
     '</div></div>' +
     '<div class="btnrow"><button class="btn btn-primary" data-act="print-month" data-m="' + mk + '">طباعة / حفظ PDF</button>' +
     '<button class="btn" data-act="share-month" data-m="' + mk + '">إرسال النص</button></div>' +
@@ -2718,7 +3105,11 @@ function reportsDocHTML() {
     '<table><thead><tr><th>التصنيف</th><th class="n">عدد</th><th class="n">قيمة بالتكلفة</th></tr></thead><tbody>' + byCat + '</tbody></table>' +
     '<div class="thanks">' + esc(db.settings.biz) + '</div></div>';
 }
-function printDocHTML(html) { P.innerHTML = html; setTimeout(() => { if (!LOCK.locked()) window.print(); }, 80); }
+function printDocHTML(html) {
+  if (!homeMoneyIsVisible()) return;
+  P.dataset.privateReport = '1'; P.innerHTML = html;
+  setTimeout(() => { if (homeMoneyIsVisible()) window.print(); }, 80);
+}
 /* ============ SYNC (optional, off by default) ============ */
 /* Nothing here runs unless db.settings.sync.enabled is true and a token exists.
    Without it the app is exactly the local app it has always been. */
@@ -3402,7 +3793,7 @@ const LOCK = {
     if ((recovered && !this.resetGrantValid()) || old !== this.rec) throw Error('Lock state changed');
     if (!recovered && this.locked()) throw Error('App locked');
     const owner = this.linkOwner() || (old && old.googleUid) || '';
-    this.write({v:1,salt,hash,googleUid:owner,failed:0,retryAfter:0});
+    this.write({v:1,salt,hash,googleUid:owner,failed:0,retryAfter:0,...(old && old.passkey ? {passkey:old.passkey} : {})});
     this.grant = null;
     this.opened = true;
   },
@@ -3479,6 +3870,90 @@ const LOCK = {
     finally { try { sessionStorage.removeItem(LOCK_RECOVERY_KEY); } catch (e) {} this.busy = false; render(); }
   }
 };
+/* ============ FINGERPRINT UNLOCK (WebAuthn) ============ */
+function bioB64(bytes) {
+  let s = '';
+  new Uint8Array(bytes).forEach(b => { s += String.fromCharCode(b); });
+  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+function bioBytes(id) {
+  const s = String(id || '').replace(/-/g, '+').replace(/_/g, '/');
+  const raw = atob(s + '==='.slice((s.length + 3) % 4));
+  return Uint8Array.from(raw, c => c.charCodeAt(0));
+}
+const BIO = {
+  supported() { return typeof window.PublicKeyCredential === 'function' && !!(navigator.credentials && navigator.credentials.create); },
+  enrolled() { return !!(LOCK.rec && LOCK.rec.passkey && LOCK.rec.passkey.id); },
+  async available() {
+    if (!this.supported()) return false;
+    try {
+      if (typeof PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable !== 'function') return false;
+      return await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable();
+    } catch (e) { return false; }
+  },
+  rp() { return { name: 'المجد جروب للحلول المكتبية', ...(location.hostname ? { id: location.hostname } : {}) }; },
+  async enroll() {
+    if (!LOCK.rec) return 'لازم تفعّل قفل التطبيق الأول، عشان كلمة المرور تفضل بديل دايمًا.';
+    if (LOCK.locked()) return 'افتح التطبيق الأول.';
+    if (!(await this.available())) return 'الجهاز ده أو المتصفح ده مش بيدعم بصمة للتطبيقات. هتفضل تفتح بكلمة المرور.';
+    try {
+      const cred = await navigator.credentials.create({ publicKey: {
+        challenge: crypto.getRandomValues(new Uint8Array(32)),
+        rp: this.rp(),
+        user: { id: crypto.getRandomValues(new Uint8Array(16)), name: (LOCK.rec.googleUid || 'almagd') + '@device', displayName: 'المجد جروب' },
+        pubKeyCredParams: [{ type: 'public-key', alg: -7 }, { type: 'public-key', alg: -257 }],
+        authenticatorSelection: { authenticatorAttachment: 'platform', userVerification: 'required', residentKey: 'preferred' },
+        timeout: 60000,
+        attestation: 'none'
+      } });
+      if (!cred || !cred.rawId) return 'البصمة ما اتسجلتش. جرب تاني.';
+      LOCK.write({ ...LOCK.rec, passkey: { id: bioB64(cred.rawId), addedAt: new Date().toISOString() } });
+      return '';
+    } catch (e) {
+      if (String(e && e.name) === 'NotAllowedError') return 'اتلغى تسجيل البصمة.';
+      return 'ما قدرناش نسجل البصمة على الجهاز ده. هتفضل تفتح بكلمة المرور.';
+    }
+  },
+  remove() {
+    if (!LOCK.rec) return '';
+    const rec = { ...LOCK.rec };
+    delete rec.passkey;
+    LOCK.write(rec);
+    return '';
+  },
+  async unlock() {
+    if (!this.enrolled() || !LOCK.locked()) return;
+    LOCK.busy = true; LOCK.message = ''; render();
+    try {
+      const rec = LOCK.rec;
+      const cred = await navigator.credentials.get({ publicKey: {
+        challenge: crypto.getRandomValues(new Uint8Array(32)),
+        ...(location.hostname ? { rpId: location.hostname } : {}),
+        allowCredentials: [{ type: 'public-key', id: bioBytes(rec.passkey.id) }],
+        userVerification: 'required',
+        timeout: 60000
+      } });
+      if (!cred || !cred.rawId || bioB64(cred.rawId) !== rec.passkey.id) { LOCK.message = 'البصمة ما طابقتش البصمة المسجلة. استخدم كلمة المرور.'; return; }
+      if (cred.response && cred.response.userVerified === false) { LOCK.message = 'لازم تتأكد بالبصمة نفسها. استخدم كلمة المرور.'; return; }
+      if (!LOCK.rec || LOCK.rec.salt !== rec.salt) return;
+      LOCK.write({ ...LOCK.rec, failed: 0, retryAfter: 0 });
+      LOCK.opened = true; LOCK.grant = null;
+      restoreAppAuth();
+    } catch (e) {
+      LOCK.message = String(e && e.name) === 'NotAllowedError' ? 'اتلغت البصمة. اكتب كلمة المرور.' : 'البصمة ما اشتغلتش. اكتب كلمة المرور.';
+    } finally { LOCK.busy = false; render(); }
+  }
+};
+function bioSettingsHTML() {
+  if (!LOCK.rec) return '<div class="card tight"><h3>فتح ببصمة الإصبع</h3><div class="small muted">فعّل قفل التطبيق الأول، وبعدها تقدر تسجل بصمتك وتفتح بيها.</div></div>';
+  return '<div class="card tight"><h3>فتح ببصمة الإصبع</h3>' +
+    '<div class="small muted">البصمة بتفتح التطبيق بس — مش تشفير للبيانات. كلمة المرور هي البديل دايمًا لو البصمة مشتغلتش.</div>' +
+    (BIO.enrolled()
+      ? '<div class="info-box">البصمة متسجلة على الجهاز ده.</div><button type="button" class="btn btn-block" data-act="bio-remove">شيل البصمة</button>'
+      : '<button type="button" class="btn btn-primary btn-block" data-act="bio-enroll">سجل البصمة</button>') +
+    '</div>';
+}
+
 function lockInput(name, caption, password, auto) {
   return '<div class="field"><label for="lock-' + name + '">' + caption + '</label><input id="lock-' + name + '" name="' + name + '" type="' + (password ? 'password' : 'text') + '" autocomplete="' + auto + '" autocapitalize="none" spellcheck="false" maxlength="' + (password ? 128 : 80) + '" required></div>';
 }
@@ -3491,7 +3966,8 @@ function lockGateHTML() {
   if (LOCK.unreadable) return head('قفل التطبيق') + '<div class="danger-box">مش قادر أقرأ إعدادات القفل. التطبيق ما فتحش عشان يحافظ على خصوصيتك.</div>';
   if (reset) return head('تغيير قفل التطبيق') + status + '<form data-form="lock-reset" class="card"><h3>اتأكد حساب جوجل</h3>' + lockNewFields() + '<button class="btn btn-primary btn-block" type="submit">احفظ وافتح التطبيق</button></form>';
   const forgotten = LOCK.rec && LOCK.rec.googleUid ? '<button type="button" class="btn btn-block" data-act="lock-forgot">نسيت الباسورد؟ ادخل بحساب جوجل المرتبط</button>' : '<details class="card tight"><summary>نسيت الباسورد؟</summary><div class="small muted">مفيش حساب جوجل مرتبط بالقفل على الجهاز ده، فمفيش استرجاع. مسح بيانات التطبيق هيشيل القفل ويمسح كل البيانات المحلية. لو عندك نسخة احتياطية خارج التطبيق تقدر تسترجعها بعد كده.</div></details>';
-  return head('قفل التطبيق', 'المجد جروب للحلول المكتبية') + status + '<form data-form="lock-unlock" class="card">' + lockInput('user','اسم المستخدم',false,'username') + lockInput('pass','كلمة المرور',true,'current-password') + '<button class="btn btn-primary btn-block" type="submit"' + (LOCK.busy ? ' disabled' : '') + '>افتح التطبيق</button></form>' + forgotten + '<div class="card tight">' + lockNote() + '</div>';
+  const bioBtn = BIO.enrolled() ? '<button type="button" class="btn btn-primary btn-block" data-act="bio-unlock"' + (LOCK.busy ? ' disabled' : '') + '>افتح بالبصمة</button><div class="small muted center" style="margin:8px 0">أو اكتب كلمة المرور</div>' : '';
+  return head('قفل التطبيق', 'المجد جروب للحلول المكتبية') + status + bioBtn + '<form data-form="lock-unlock" class="card">' + lockInput('user','اسم المستخدم',false,'username') + lockInput('pass','كلمة المرور',true,'current-password') + '<button class="btn btn-primary btn-block" type="submit"' + (LOCK.busy ? ' disabled' : '') + '>افتح التطبيق</button></form>' + forgotten + '<div class="card tight">' + lockNote() + '</div>';
 }
 function lockSettingsHTML() {
   const setup = !LOCK.rec;
@@ -3500,7 +3976,7 @@ function lockSettingsHTML() {
   return '<form data-form="lock-settings" class="card"><h3>' + (setup ? 'تفعيل قفل التطبيق' : 'تغيير قفل التطبيق') + '</h3>' + lockNote() + status +
     '<p class="small muted">' + (owner ? 'تقدر تسترجع القفل بحساب جوجل المرتبط لو نسيته.' : 'مفيش حساب جوجل متأكد للمزامنة. لو نسيت كلمة المرور مفيش استرجاع من غير نسخة احتياطية خارج التطبيق.') + '</p>' +
     (setup ? '' : lockInput('old-user','اسم المستخدم الحالي',false,'username') + lockInput('old-pass','كلمة المرور الحالية',true,'current-password')) + lockNewFields() +
-    '<button type="submit" class="btn btn-primary btn-block">' + (setup ? 'فعّل القفل' : 'احفظ بيانات القفل الجديدة') + '</button>' + (setup ? '' : '<button type="button" class="btn btn-block" data-act="lock-now" style="margin-top:8px">اقفل دلوقتي</button>') + '</form>';
+    '<button type="submit" class="btn btn-primary btn-block">' + (setup ? 'فعّل القفل' : 'احفظ بيانات القفل الجديدة') + '</button>' + (setup ? '' : '<button type="button" class="btn btn-block" data-act="lock-now" style="margin-top:8px">اقفل دلوقتي</button>') + '</form>' + bioSettingsHTML();
 }
 async function submitLockForm(f) {
   const kind = f.dataset.form;
@@ -3542,7 +4018,7 @@ function validInvoiceDueDate(value) {
 function invoiceCreditDueDate(s) {
   const current = validInvoiceDueDate(s.dueDate);
   if (current || Object.prototype.hasOwnProperty.call(s, 'dueDate')) return current;
-  const p = db.payments.filter(x => x.ref === s.no && validInvoiceDueDate(x.dueDate)).sort((a,b) => String(b.updatedAt || b.date).localeCompare(String(a.updatedAt || a.date)))[0];
+  const p = db.payments.filter(x => !x.void && x.ref === s.no && validInvoiceDueDate(x.dueDate)).sort((a,b) => String(b.updatedAt || b.date).localeCompare(String(a.updatedAt || a.date)))[0];
   return p ? validInvoiceDueDate(p.dueDate) : '';
 }
 function creditRow(doc, kind) {
@@ -3639,7 +4115,7 @@ function saleDocHTML(s) {
   }).join('');
   return '<div class="inv">' +
     docHead('فاتورة', '') +
-    '<div class="meta"><div><b>فاتورة رقم:</b> <span class="num">' + esc(s.no) + '</span></div>' +
+    '<div class="meta"><div><b>فاتورة رقم:</b> <span class="num">' + esc(s.no) + '</span>' + (s.noTemp ? ' (مؤقت)' : '') + '</div>' +
     '<div><b>التاريخ:</b> <span class="num">' + fmtDate(s.date) + '</span></div></div>' +
     '<div class="meta"><div><b>العميل:</b> ' + esc(custName(s.customerId)) + '</div>' +
     (s.site ? '<div><b>الموقع:</b> ' + esc(s.site) + '</div>' : '') + '</div>' +
@@ -3656,22 +4132,26 @@ function saleDocHTML(s) {
 }
 function jobDocHTML(j) {
   const total = jobTotal(j), paid = jobPaid(j), due = jobDue(j);
-  const parts = (j.parts || []).map((p, i) => {
-    const it = itemById(p.itemId) || { name: '—' };
-    return '<tr><td class="n">' + (i + 1) + '</td><td>' + esc(it.name) + '</td><td class="n">' + fmt(p.qty) + '</td><td class="n">' + fmt(p.price) + '</td><td class="n">' + fmt(num(p.qty) * num(p.price)) + '</td></tr>';
+  const allRows = [];
+  jobMachines(j).forEach((m, mi) => (m.parts || []).forEach(p => allRows.push({ m: mi + 1, p })));
+  const parts = allRows.map((row, i) => {
+    const p = row.p, it = p.itemId ? (itemById(p.itemId) || { name: '—' }) : { name: p.name || 'قطعة' };
+    return '<tr><td class="n">' + (i + 1) + '</td>' + (jobIsMulti(j) ? '<td class="n">' + row.m + '</td>' : '') + '<td>' + esc(it.name) + '</td><td class="n">' + fmt(p.qty) + '</td><td class="n">' + fmt(p.price) + '</td><td class="n">' + fmt(num(p.qty) * num(p.price)) + '</td></tr>';
   }).join('');
   return '<div class="inv">' +
     docHead('فاتورة مهمة', '') +
-    '<div class="meta"><div><b>مهمة رقم:</b> <span class="num">' + esc(j.no) + '</span></div>' +
+    '<div class="meta"><div><b>مهمة رقم:</b> <span class="num">' + esc(j.no) + '</span>' + (j.noTemp ? ' (مؤقت)' : '') + '</div>' +
     '<div><b>التاريخ:</b> <span class="num">' + fmtDate(j.date) + '</span></div></div>' +
     '<div class="meta"><div><b>العميل:</b> ' + esc(custName(j.customerId)) + '</div><div><b>النوع:</b> ' + esc(j.type) + '</div></div>' +
     '<div class="meta">' + (j.site ? '<div><b>الموقع:</b> ' + esc(j.site) + '</div>' : '') +
-    (j.model ? '<div><b>الموديل:</b> ' + esc(j.model) + '</div>' : '') +
-    (j.serial ? '<div><b>السيريال:</b> <span class="num">' + esc(j.serial) + '</span></div>' : '') + '</div>' +
+    (jobIsMulti(j) ? '' : (j.model ? '<div><b>الموديل:</b> ' + esc(j.model) + '</div>' : '') + (j.serial ? '<div><b>السيريال:</b> <span class="num">' + esc(j.serial) + '</span></div>' : '')) + '</div>' +
     (j.desc ? '<div style="font-size:.88rem;margin:6px 0"><b>وصف الشغل:</b> ' + esc(j.desc) + '</div>' : '') +
-    (parts ? '<table><thead><tr><th style="width:8mm">#</th><th>القطعة</th><th class="n" style="width:16mm">الكمية</th><th class="n" style="width:22mm">السعر</th><th class="n" style="width:24mm">الإجمالي</th></tr></thead><tbody>' + parts + '</tbody></table>' : '') +
-    '<div class="sums"><div><span>المصنعية</span><span class="num">' + money(j.labor) + '</span></div>' +
-    '<div><span>قيمة القطع</span><span class="num">' + money(jobPartsValue(j)) + '</span></div>' + discountRows(j, jobSubtotal(j), true) +
+    (parts ? '<table><thead><tr><th style="width:8mm">#</th>' + (jobIsMulti(j) ? '<th style="width:14mm">ماكينة</th>' : '') + '<th>القطعة</th><th class="n" style="width:16mm">الكمية</th><th class="n" style="width:22mm">السعر</th><th class="n" style="width:24mm">الإجمالي</th></tr></thead><tbody>' + parts + '</tbody></table>' : '') +
+    (jobIsMulti(j) ? '<table><thead><tr><th style="width:8mm">#</th><th>الماكينة</th><th>المسؤول</th><th class="n" style="width:22mm">مصنعية</th><th class="n" style="width:22mm">قطع</th></tr></thead><tbody>' + jobMachines(j).map((m, i) => '<tr><td class="n">' + (i + 1) + '</td><td>' + esc([m.model, m.serial].filter(Boolean).join(' • ') || '—') + '</td><td>' + esc([m.responsible, m.responsiblePhone].filter(Boolean).join(' • ') || '—') + '</td><td class="n">' + money(m.labor) + '</td><td class="n">' + money(m.partsAmount) + '</td></tr>').join('') + '</tbody></table>' : '') +
+    '<div class="sums">' + (jobIsMulti(j) ? '<div><span>مصنعية الماكينات</span><span class="num">' + money(machinesLabor(j)) + '</span></div>' +
+    '<div><span>قطع غيار الماكينات</span><span class="num">' + money(machinesParts(j)) + '</span></div>'
+     : '<div><span>المصنعية</span><span class="num">' + money(j.labor) + '</span></div>' +
+    '<div><span>قيمة القطع</span><span class="num">' + money(machinesParts(j)) + '</span></div>') + discountRows(j, jobSubtotal(j), true) +
     '<div class="tot"><span>الإجمالي</span><span class="num">' + money(total) + '</span></div>' +
     '<div><span>المدفوع</span><span class="num">' + money(paid) + '</span></div>' +
     '<div><span>الباقي</span><span class="num">' + money(due) + '</span></div></div>' +
@@ -3682,14 +4162,12 @@ function jobDocHTML(j) {
 function printSale(no) {
   const s = saleByNo(no);
   if (!s) return toast('الفاتورة مش موجودة', true);
-  if (s.noTemp) return toast('استنى الرقم النهائي قبل الطباعة', true);
   P.innerHTML = saleDocHTML(s);
   setTimeout(() => { if (!LOCK.locked()) window.print(); }, 60);
 }
 function printJob(no) {
   const j = jobByNo(no);
   if (!j) return toast('المهمة مش موجودة', true);
-  if (j.noTemp) return toast('استنى الرقم النهائي قبل الطباعة', true);
   P.innerHTML = jobDocHTML(j);
   setTimeout(() => { if (!LOCK.locked()) window.print(); }, 60);
 }
@@ -3808,8 +4286,10 @@ document.addEventListener('click', async function (e) {
   const t = e.target.closest('[data-act]');
   if (!t) return;
   const a = t.dataset.act;
-  if (LOCK.locked()) { if (a === 'lock-forgot') await LOCK.beginRecovery(); return; }
+  if (LOCK.locked()) { if (a === 'lock-forgot') await LOCK.beginRecovery(); else if (a === 'bio-unlock') await BIO.unlock(); return; }
   if (a === 'lock-now') { LOCK.lockNow(); return; }
+  if (a === 'bio-enroll') { if (LOCK.busy) return; const msg = await BIO.enroll(); toast(msg || 'اتسجلت البصمة. تقدر تفتح بيها من المرة الجاية.', !!msg); render(); return; }
+  if (a === 'bio-remove') { if (!confirm('تشيل البصمة؟ هتفتح بكلمة المرور بعد كده.')) return; BIO.remove(); toast('اتشالت البصمة'); render(); return; }
   const seg = parseHash().seg;
   if (a === 'go') {
     if (t.dataset.alert === 'low') { ROUTES.stock.q = ''; ROUTES.stock.cat = ''; ROUTES.stock.only = 'low'; }
@@ -3823,7 +4303,9 @@ document.addEventListener('click', async function (e) {
     const it = itemById(t.dataset.id);
     if (!it) return;
     if (draft.kind === 'sale') draft.lines.push({ itemId: it.id, qty: '1', price: String(num(it.price)), disc: '' });
-    else if (draft.kind === 'job') draft.parts.push({ itemId: it.id, qty: '1', price: String(num(it.price)) });
+    else if (draft.kind === 'job') {
+      draftMachineParts(parseInt(draft.pickerFor || '0', 10)).push({ itemId: it.id, qty: '1', price: String(num(it.price)) });
+    }
     else if (draft.kind === 'purchase') draft.lines.push({ itemId: it.id, qty: '1', cost: String(num(it.cost)) });
     else if (draft.kind === 'quote') draft.lines.push({ itemId: it.id, qty: '1', price: String(num(it.price)), disc: '' });
     draft.pickerOpen = false; draft.pickerQ = '';
@@ -3833,13 +4315,59 @@ document.addEventListener('click', async function (e) {
   if (a === 'sale-add-line') { if (!draft) return; draft.pickerOpen = true; draft.pickerQ = ''; refreshDraftView(); scrollPicker(); setTimeout(() => { const i = document.getElementById('picker-q'); if (i) i.focus(); }, 60); return; }
   if (a === 'sale-del-line') { if (!draft) return; draft.lines.splice(parseInt(t.dataset.i, 10), 1); refreshDraftView(); return; }
   if (a === 'sale-save') { if (saving) return; saving = true; Promise.resolve(saveSale()).catch(err => toast(String(err && err.message || err), true)).finally(() => { saving = false; }); return; }
-  if (a === 'job-add-part') { if (!draft) return; draft.pickerOpen = true; draft.pickerQ = ''; refreshDraftView(); scrollPicker(); return; }
-  if (a === 'job-del-part') { if (!draft) return; draft.parts.splice(parseInt(t.dataset.i, 10), 1); refreshDraftView(); return; }
+  if (a === 'job-add-part') { if (!draft) return; draft.pickerFor = parseInt(t.dataset.i || '0', 10); draft.pickerOpen = true; draft.pickerQ = ''; refreshDraftView(); scrollPicker(); return; }
+  if (a === 'job-add-free-part') { if (!draft) return; const arr = draftMachineParts(parseInt(t.dataset.i || '0', 10)); arr.push({ name: '', qty: '1', price: '' }); refreshDraftView(); return; }
+    if (a === 'job-del-part') { if (!draft) return; const arr = draftMachineParts(parseInt(t.dataset.m || '0', 10)); arr.splice(parseInt(t.dataset.i, 10), 1); refreshDraftView(); return; }
   if (a === 'job-save') { if (saving) return; saving = true; Promise.resolve(saveJob()).catch(err => toast(String(err && err.message || err), true)).finally(() => { saving = false; }); return; }
   if (a === 'ret-save') { if (saving) return; saving = true; try { saveReturn(); } finally { saving = false; } return; }
   if (a === 'print-sale') { printSale(t.dataset.no); return; }
   if (a === 'print-job') { printJob(t.dataset.no); return; }
   if (a === 'pay-add') { payPrefill = t.dataset.ref; go('#/payments'); return; }
+  if (a === 'pay-void') {
+    const p = paymentById(t.dataset.id);
+    if (!p || p.void) return;
+    if (!confirm('حذف الدفعة ' + money(p.amount) + ' على ' + (p.ref || 'بدون مرجع') + '؟\nهتتشال من كل الحسابات، وتفضل في السجل بعلامة «ملغي» وتقدر ترجعها.')) return;
+    const at = new Date().toISOString();
+    p.void = true; p.voidedAt = at;
+    p.voidHistory = Array.isArray(p.voidHistory) ? p.voidHistory : [];
+    p.voidHistory.push({ action: 'void', at });
+    if (!saveDB()) { delete p.void; return; }
+    toast('اتحذفت الدفعة'); render(); return;
+  }
+  if (a === 'purchpay-void') {
+    const p = purchaseById(t.dataset.id);
+    const i = parseInt(t.dataset.i, 10);
+    const x = p && (p.payments || [])[i];
+    if (!x || x.void) return;
+    if (!confirm('حذف دفعة المورد ' + money(x.amount) + '؟\nهتتشال من حساب المورد، وتفضل في السجل بعلامة «ملغي».')) return;
+    const at = new Date().toISOString();
+    x.void = true; x.voidedAt = at;
+    x.voidHistory = Array.isArray(x.voidHistory) ? x.voidHistory : [];
+    x.voidHistory.push({ action: 'void', at });
+    if (!saveDB()) { delete x.void; return; }
+    toast('اتحذفت الدفعة'); render(); return;
+  }
+  if (a === 'purchpay-restore') {
+    const p = purchaseById(t.dataset.id);
+    const i = parseInt(t.dataset.i, 10);
+    const x = p && (p.payments || [])[i];
+    if (!x || !x.void) return;
+    x.voidHistory = Array.isArray(x.voidHistory) ? x.voidHistory : [];
+    x.voidHistory.push({ action: 'restore', at: new Date().toISOString() });
+    delete x.void; delete x.voidedAt;
+    if (!saveDB()) return;
+    toast('رجعت الدفعة'); render(); return;
+  }
+  if (a === 'pay-restore') {
+    const p = paymentById(t.dataset.id);
+    if (!p || !p.void) return;
+    const at = new Date().toISOString();
+    p.voidHistory = Array.isArray(p.voidHistory) ? p.voidHistory : [];
+    p.voidHistory.push({ action: 'restore', at });
+    delete p.void; delete p.voidedAt;
+    if (!saveDB()) return;
+    toast('رجعت الدفعة'); render(); return;
+  }
   if (a === 'ret-new') { draft = newReturnDraft(t.dataset.no); go('#/returns/inv=' + t.dataset.no); return; }
   if (a === 'sale-void') {
     const s = saleByNo(t.dataset.no);
@@ -3894,10 +4422,23 @@ document.addEventListener('click', async function (e) {
   if (a === 'job-st') { ROUTES.jobs.st = t.dataset.st; render(); return; }
   if (a === 'profit-month') { ROUTES.profit.m = t.dataset.m; render(); return; }
   if (a === 'month-month') { ROUTES.month.m = t.dataset.m; render(); return; }
+  if (['print-profit','print-month','print-reports','share-month'].includes(a) && !homeMoneyIsVisible()) return toast('اظهر المبالغ بتأكيد القفل قبل الطباعة أو الإرسال.', true);
   if (a === 'print-profit') { printDocHTML(profitDocHTML(t.dataset.m)); return; }
   if (a === 'print-month') { printDocHTML(monthDocHTML(t.dataset.m)); return; }
   if (a === 'print-reports') { printDocHTML(reportsDocHTML()); return; }
+  if (a === 'print-maint') {
+    const r = parseHash();
+    const isDevice = r.arg === 'device';
+    const dev = isDevice ? deviceById(r.arg2) : null;
+    const customerId = isDevice ? (dev && dev.customerId) : r.arg2;
+    if (!customerId) return;
+    P.innerHTML = maintDocHTML(customerId, dev, maintRange(r.q));
+    setTimeout(() => { if (!LOCK.locked()) window.print(); }, 60);
+    return;
+  }
   if (a === 'share-month') { shareText('تقرير ' + monthLabel(t.dataset.m), monthShareText(t.dataset.m), ''); return; }
+  if (a === 'job-add-machine') { if (!draft) return; draft.extras = draft.extras || []; draft.extras.push({ deviceId: '', model: '', serial: '', blackMeter: '', colorMeter: '', parts: [] }); refreshDraftView(); return; }
+  if (a === 'job-del-machine') { if (!draft) return; draft.extras = draft.extras || []; draft.extras.splice(parseInt(t.dataset.i, 10), 1); refreshDraftView(); return; }
   if (a === 'job-need-chip') {
     if (!draft) return;
     const cur = String(draft.nextNeed || '').trim();
@@ -3952,7 +4493,7 @@ document.addEventListener('click', async function (e) {
     try {
     const nn = syncNumbersOn() ? await takeNo('job') : takeNoLocal('job');
     const no = nn.no;
-    db.jobs.push(markTemp({ id: uid(), no, date: todayISO(), type: 'صيانة طابعة', customerId: x.customerId, site: '', model: x.device || '', serial: x.serial || '', desc: (x.condition ? x.condition + ' — ' : '') + 'من إيصال استلام ' + x.no, status: 'مفتوحة', labor: 0, note: x.accessories ? 'ملحقات: ' + x.accessories : '', parts: [], blackMeter: '', colorMeter: '', void: false, createdAt: new Date().toISOString() }, nn));
+    db.jobs.push(markTemp({ id: uid(), no, date: todayISO(), type: 'صيانة طابعة', customerId: x.customerId, deviceId: deviceForRecord(x)?.id || '', site: '', model: x.device || '', serial: x.serial || '', desc: (x.condition ? x.condition + ' — ' : '') + 'من إيصال استلام ' + x.no, status: 'مفتوحة', labor: 0, note: x.accessories ? 'ملحقات: ' + x.accessories : '', parts: [], blackMeter: '', colorMeter: '', void: false, createdAt: new Date().toISOString() }, nn));
     x.jobNo = no; saveDB(); toast('اتعملت مهمة ' + no); go('#/job/' + no);
     } finally { saving = false; }
     return;
@@ -4028,6 +4569,21 @@ document.addEventListener('click', async function (e) {
   if (a === 'warranty-filter') { ROUTES.warranties.f = t.dataset.f; render(); return; }
   if (a === 'warranty-preset') { const inp = document.querySelector('form[data-form="warranty"] input[name="months"]'); if (inp) inp.value = t.dataset.m; return; }
   if (a === 'backup-export') { exportBackup(); return; }
+  if (a === 'reset-backup') {
+    if (RESET.ready) return;
+    try { RESET.name = writeBackupFile(); RESET.ready = true; toast('نزلت النسخة: ' + RESET.name); }
+    catch (e) { RESET.ready = false; toast('ما قدرناش ننزّل النسخة الاحتياطية، فما اتمسحش حاجة. جرب تاني.', true); }
+    render(); return;
+  }
+  if (a === 'reset-wipe') {
+    if (!RESET.ready || !RESET.name) return toast('نزّل النسخة الأول.', true);
+    if (!confirm('مسح كل البيانات دلوقتي؟\nالنسخة اللي نزلت: ' + RESET.name + '\nمفيش رجوع بعد كده غير من الملف ده.')) return;
+    resetWipeNow();
+    if (!saveDB()) { toast('المسح ما اتحفظش. البيانات زي ما هي.', true); return; }
+    toast('اتمسحت البيانات. النسخة محفوظة في ' + (RESET.name || 'الملف اللي نزل'));
+    go('#/home'); return;
+  }
+  if (a === 'reset-cancel') { RESET.ready = false; RESET.name = ''; go('#/settings'); return; }
   if (a === 'logo-del') { db.settings.logo = ''; saveDB(); render(); return; }
 });
 function scrollPicker() { setTimeout(function () { const el = document.getElementById('picker'); if (el) el.scrollIntoView({ block: 'center' }); }, 40); }
@@ -4112,13 +4668,16 @@ document.addEventListener('input', function (e) {
     updateSaleTotal();
     return;
   }
-  if (t.dataset.live === 'job-head') { if (!draft) return; draft[t.dataset.f] = t.value; if (t.dataset.f === 'labor') updateJobTotal(); return; }
+  if (t.dataset.live === 'job-head') { if (!draft || ['customerId','deviceId'].includes(t.dataset.f)) return; draft[t.dataset.f] = t.value; if (t.dataset.f === 'labor') updateJobTotal(); return; }
+  if (t.dataset.live === 'job-machine') { if (!draft) return; const e = (draft.extras || [])[+t.dataset.i]; if (!e) return; e[t.dataset.f] = t.value; if (['labor','partsAmount'].includes(t.dataset.f)) updateJobTotal(); return; }
   if (t.dataset.live === 'job-part') {
     if (!draft) return;
-    const i = parseInt(t.dataset.i, 10), f = t.dataset.f;
-    draft.parts[i][f] = t.value;
+    const m = parseInt(t.dataset.m || '0', 10), i = parseInt(t.dataset.i, 10), f = t.dataset.f;
+    const arr = draftMachineParts(m);
+    if (!arr[i]) return;
+    arr[i][f] = t.value;
     const box = t.closest('.line-edit');
-    if (box) { const b = box.querySelector('.line-sum b'); if (b) b.textContent = money(num(draft.parts[i].qty) * num(draft.parts[i].price)); }
+    if (box) { const b = box.querySelector('.line-sum b'); if (b) b.textContent = money(num(arr[i].qty) * num(arr[i].price)); }
     updateJobTotal();
     return;
   }
@@ -4130,8 +4689,16 @@ function updateJobTotal() {
 document.addEventListener('change', function (e) {
   if (LOCK.locked()) return;
   const t = e.target;
+  if (t.name === 'moneyPreference') {
+    const box = t.form.querySelector('[data-money-pref-credentials]');
+    box.hidden = t.value !== 'visible' || moneyAlwaysVisible();
+    box.querySelectorAll('input').forEach(n => { n.required = !box.hidden; n.disabled = box.hidden; });
+    return;
+  }
   if (t.dataset.live === 'sale-head' && t.dataset.f === 'customerId') { draft.customerId = t.value; refreshSell(); return; }
-  if (t.dataset.live === 'job-head' && t.dataset.f === 'customerId') { draft.customerId = t.value; refreshDraftView(); return; }
+  if (t.dataset.live === 'job-head' && t.dataset.f === 'customerId') { if (!draft) return; if (draft.customerId !== t.value) { if (draft.deviceId || draft.originalDeviceId) { draft.model = ''; draft.serial = ''; } draft.deviceId = ''; draft.originalDeviceId = ''; (draft.extras || []).forEach(e => { e.deviceId = ''; }); } draft.customerId = t.value; refreshDraftView(); return; }
+  if (t.dataset.live === 'job-head' && t.dataset.f === 'deviceId') { if (!draft) return; draft.originalDeviceId = ''; setJobDevice(draft,t.value); refreshDraftView(); return; }
+  if (t.dataset.live === 'job-machine' && t.dataset.f === 'deviceId') { if (!draft) return; const e = (draft.extras || [])[+t.dataset.i]; if (!e) return; const dv = deviceById(t.value); e.deviceId = dv && dv.customerId === draft.customerId ? dv.id : ''; if (e.deviceId) { e.model = dv.model || dv.device || ''; e.serial = dv.serial || ''; } refreshDraftView(); return; }
   if (t.dataset.live === 'ret-head') { draft[t.dataset.f] = t.value; render(); return; }
   if (t.dataset.change === 'ret-inv') { draft.invoiceNo = t.value.trim().toUpperCase(); draft.itemId = ''; render(); return; }
   if (t.dataset.change === 'import-file') { handleImport(t.files && t.files[0]); return; }
@@ -4144,6 +4711,7 @@ document.addEventListener('submit', async function (e) {
   if (!f) return;
   e.preventDefault();
   const kind = f.dataset.form;
+  if (kind === 'money-reveal' || kind === 'money-prefs') { await submitMoneyPrivacy(f); return; }
   if (['lock-unlock','lock-settings','lock-reset'].includes(kind)) { await submitLockForm(f); return; }
   if (LOCK.locked()) return;
   const id = f.dataset.id || '';
@@ -4207,6 +4775,17 @@ document.addEventListener('submit', async function (e) {
     else Object.assign(db.faults.find(x => x.id === id), { code: get('code'), model: get('model'), symptom: get('symptom'), solution: get('solution'), note: get('note') });
     saveDB(); toast('اتحفظ العطل'); go('#/faults'); return;
   }
+  if (kind === 'maint-search') {
+    go('#/maint?q=' + encodeURIComponent(get('q')));
+    return;
+  }
+  if (kind === 'maint-range') {
+    const f = document.querySelector('[data-form="maint-range"]');
+    const base = f && f.dataset.base;
+    if (!base) return;
+    go(base + '?p=range&from=' + encodeURIComponent(get('from')) + '&to=' + encodeURIComponent(get('to')));
+    return;
+  }
   if (kind === 'invoice-terms') {
     const sale = db.sales.find(x => x.id === id);
     const date = get('dueDate');
@@ -4223,11 +4802,13 @@ document.addEventListener('submit', async function (e) {
     if (dueDate && !validInvoiceDueDate(dueDate)) return toast('راجع ميعاد السداد', true);
     const s = ref ? saleByNo(ref) : null, j = ref && !s ? jobByNo(ref) : null, doc = s || j;
     if (ref && !doc) return toast('رقم المرجع ' + ref + ' مش موجود', true);
+    const payDate = get('date') || todayISO();
+    if (isDuplicatePayment(db.payments, ref, amount, payDate) && !confirmDuplicatePayment(amount, ref)) return;
     if (dueDate && (!s || s.void || saleDue(s) - amount <= 0)) return toast('ميعاد السداد الجديد لفاتورة بيع هيفضل عليها باقي بعد الدفعة بس', true);
     const before = s && {...s};
     if (dueDate) stampInvoiceDueDate(s, dueDate);
     if (doc) ref = doc.no;
-    db.payments.push({ id: uid(), date: get('date') || todayISO(), type: s ? 'فاتورة بيع' : j ? 'مهمة خدمة' : 'دفعة عامة', ref, amount, method, note: get('note'), customerId: doc ? doc.customerId || '' : '', ...(dueDate ? {dueDate} : {}) });
+    db.payments.push({ id: uid(), date: payDate, type: s ? 'فاتورة بيع' : j ? 'مهمة خدمة' : 'دفعة عامة', ref, amount, method, note: get('note'), customerId: doc ? doc.customerId || '' : '', ...(dueDate ? {dueDate} : {}) });
     if (!saveDB()) { db.payments.pop(); if (dueDate) db.sales[db.sales.indexOf(s)] = before; return; }
     toast('اتحفظت الدفعة'); render(); return;
   }
@@ -4243,7 +4824,9 @@ document.addEventListener('submit', async function (e) {
     const amount = num(get('amount'));
     if (!amount) return toast('اكتب المبلغ', true);
     if (!Array.isArray(p.payments)) p.payments = [];
-    p.payments.push({ date: get('date') || todayISO(), amount, method: get('method'), note: get('note') });
+    const puDate = get('date') || todayISO();
+    if ((p.payments || []).some(x => !x.void && num(x.amount) === num(amount) && String(x.date) === puDate) && !confirmDuplicatePayment(amount, p.no)) return;
+    p.payments.push({ date: puDate, amount, method: get('method'), note: get('note') });
     saveDB(); toast('اتسجلت الدفعة'); render(); return;
   }
   if (kind === 'appt') {
@@ -4292,7 +4875,7 @@ document.addEventListener('submit', async function (e) {
   }
   if (kind === 'settings') {
     clearHomeMoneyReveal();
-    Object.assign(db.settings, { homeMoneyAlwaysVisible: get('homeMoneyVisibility') === 'visible', biz: get('biz') || db.settings.biz, owner: get('owner') || db.settings.owner, phone: arDigits(get('phone')) || db.settings.phone, address: get('address'), taxNo: get('taxNo') });
+    Object.assign(db.settings, { biz: get('biz') || db.settings.biz, owner: get('owner') || db.settings.owner, phone: arDigits(get('phone')) || db.settings.phone, address: get('address'), taxNo: get('taxNo') });
     saveDB(); toast('اتحفظت الإعدادات'); render(); return;
   }
 });
@@ -4368,22 +4951,24 @@ function handleImport(file) {
   reader.readAsText(file);
 }
 /* boot */
-window.addEventListener('hashchange', render);
+window.addEventListener('hashchange', () => { P.textContent = ''; delete P.dataset.privateReport; render(); });
 document.addEventListener('visibilitychange', () => {
   LOCK.visibility(document.hidden);
   const r = parseHash();
   if (document.hidden) { clearHomeMoneyReveal(); repaintHomeMoney(); return; }
-  if (r.seg === 'home') clearHomeMoneyReveal();
-  if (!document.hidden && (r.seg === 'home' || r.seg === 'appts' || (r.seg === 'appt' && r.arg !== 'new' && !r.arg2))) render();
+  if (MONEY_VIEWS.includes(r.seg)) clearHomeMoneyReveal();
+  if (!document.hidden && (MONEY_VIEWS.includes(r.seg) || r.seg === 'appts' || (r.seg === 'appt' && r.arg !== 'new' && !r.arg2))) render();
 });
 window.addEventListener('pagehide', () => { if (LOCK.rec && LOCK.opened) LOCK.lockNow(); clearHomeMoneyReveal(); repaintHomeMoney(); });
 window.addEventListener('pageshow', e => { if (e.persisted) { clearHomeMoneyReveal(); repaintHomeMoney(); } });
 window.addEventListener('storage', e => {
   if (e.key !== LOCK_KEY) return;
-  const before = LOCK.rec && LOCK.rec.salt;
+  const before = LOCK.rec && LOCK.rec.salt, wasAlways = moneyAlwaysVisible();
   LOCK.read();
   if (LOCK.unreadable || (LOCK.rec && LOCK.rec.salt !== before)) LOCK.lockNow();
+  else if (wasAlways !== moneyAlwaysVisible()) { clearHomeMoneyReveal(); repaintHomeMoney(); }
 });
+window.addEventListener('afterprint', () => { if (P.dataset.privateReport === '1') { P.textContent = ''; delete P.dataset.privateReport; } });
 document.getElementById('btnback').addEventListener('click', back);
 loadDB();
 LOCK.read();
