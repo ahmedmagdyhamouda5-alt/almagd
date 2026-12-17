@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#0d5c63">
 <meta name="mobile-web-app-capable" content="yes">
-<meta name="almagd-build" content="v28-2026-12-17">
+<meta name="almagd-build" content="v29-2026-12-17">
 <title>المجد جروب - إدارة الشغل</title>
 <style>
 :root{
@@ -265,6 +265,10 @@ const BLANK = {
     logo: '',
     lastBackup: '',
     homeMoneyAlwaysVisible: false,
+    printOnly: false,
+    lastResetAt: '',
+    gen: '',
+    genOwner: false,
     sync: { enabled: false, decided: false, uid: '', email: '', projectId: '', apiKey: '', authDomain: '', lastSync: '' }
   },
   counters: { invoice: 0, job: 0, customer: 0, purchase: 0, intake: 0, quote: 0, contract: 0, stocktake: 0 },
@@ -635,6 +639,9 @@ function render() {
   document.getElementById('btnback').style.display = (r.seg === 'home' || r.seg === 'print') ? 'none' : 'inline-grid';
   const fn = ROUTES[r.seg] || ROUTES.home;
   V.innerHTML = fn(r);
+  if (typeof READONLY !== 'undefined' && READONLY.on()) {
+    V.insertAdjacentHTML('afterbegin', '<div class="info-box" style="margin:0 0 10px">الجهاز ده <b>للطباعة بس</b> — بيقرأ ويطبع، ومش بيرفع أي تعديل للحساب.</div>');
+  }
   if (fn.after) fn.after(r);
   if (typeof r.seg === 'string' && !storageOK) toast('الجهاز رافض يحفظ البيانات', true);
 }
@@ -1815,8 +1822,8 @@ function exportBackup() {
 
 /* ============ SETTINGS ============ */
 /* ============ RESET DATA ============ */
-const RESET = { name: '', ready: false };
-const RESET_COLLS = ['items', 'supplies', 'customers', 'devices', 'sales', 'payments', 'returns', 'jobs', 'expenses', 'appointments', 'warranties', 'intakes', 'quotes', 'purchases', 'contracts'];
+const RESET = { name: '', ready: false, full: false };
+const RESET_COLLS = ['items', 'supplies', 'customers', 'devices', 'sales', 'payments', 'returns', 'jobs', 'expenses', 'appointments', 'warranties', 'intakes', 'quotes', 'purchases', 'contracts', 'stocktakes'];
 function resetCounts() {
   const c = db.counters || {};
   return [['أصناف', 'items'], ['عملاء', 'customers'], ['أجهزة', 'devices'], ['مهام', 'jobs'], ['فواتير', 'sales'], ['مدفوعات', 'payments'], ['عروض أسعار', 'quotes'], ['مشتريات', 'purchases'], ['مرتجعات', 'returns'], ['مصاريف', 'expenses']]
@@ -1843,8 +1850,21 @@ function writeBackupFile() {
 }
 function resetWipeNow() {
   RESET_COLLS.forEach(k => { db[k] = []; });
-  db.counters = { ...(db.counters || {}), job: 0, invoice: 0, purchase: 0, quote: 0 };
-  RESET.name = ''; RESET.ready = false;
+  db.counters = { ...(db.counters || {}), job: 0, invoice: 0, purchase: 0, quote: 0, contract: 0, intake: 0, customer: 0, stocktake: 0 };
+  db.settings.lastResetAt = new Date().toISOString();
+  // a reset opens a new data generation, so nothing from the old account copy can come back
+  if (typeof SYNC !== 'undefined' && SYNC.newGenLocal) SYNC.newGenLocal(); else { db.settings.gen = newGenId(); db.settings.genOwner = true; }
+  if (RESET.full) {
+    // as if the program was just installed: business details and the app lock go too, the account stays
+    const keepSync = JSON.parse(JSON.stringify(db.settings.sync || {}));
+    const keepGen = db.settings.gen, keepOwner = db.settings.genOwner, keepReset = db.settings.lastResetAt, keepPrint = db.settings.printOnly;
+    db.settings = Object.assign({}, BLANK.settings);
+    db.settings.sync = Object.assign({}, BLANK.settings.sync, keepSync);
+    db.settings.gen = keepGen; db.settings.genOwner = keepOwner; db.settings.lastResetAt = keepReset; db.settings.printOnly = keepPrint;
+    try { localStorage.removeItem('almagd.lock.v1'); localStorage.removeItem('almagd.lock.recovery.v1'); } catch (e) { }
+    if (typeof LOCK !== 'undefined') { LOCK.rec = null; LOCK.recovery = null; LOCK.opened = true; }
+  }
+  RESET.name = ''; RESET.ready = false; RESET.full = false;
 }
 ROUTES.reset = function () {
   const syncOn = (() => { try { return !!syncCfg().enabled; } catch (e) { return false; } })();
@@ -1854,13 +1874,18 @@ ROUTES.reset = function () {
     '<div class="danger-box">ده بيمسح كل شغل البرنامج من الجهاز ده. مفيش رجوع إلا من نسخة احتياطية، عشان كده البرنامج بينزّل نسخة الأول قبل أي مسح.</div>' +
     '<div class="card tight"><div class="dl">' + list + '</div></div>' +
     '<div class="card tight"><h3>اللي هيتمسح</h3><div class="small">العملاء، الأجهزة والماكينات، المهام، إيصالات الاستلام، الضمانات، المواعيد، العقود، الفواتير، المدفوعات، المرتجعات، عروض الأسعار، المشتريات، المخزون وحركاته، المصاريف.</div>' +
-    '<h3 style="margin-top:10px">اللي هيفضل زي ما هو</h3><div class="small">اسم النشاط، الاسم، التليفون، العنوان، الرقم الضريبي، اللوجو، كلمة سر التطبيق، البصمة المسجلة، إعداد إظهار المبالغ، ومكتبة الأعطال.</div>' +
+    (RESET.full
+        ? '<h3 style="margin-top:10px">اللي هيفضل</h3><div class="small">حساب المزامنة بس، عشان البرنامج يبدأ جيل جديد في الحساب. الاسم والتليفون واللوجو وكلمة السر والبصمة هيتشالوا، والبرنامج هيرجع يفتح من غير كلمة سر لحد ما تحط واحدة جديدة من الإعدادات.</div>'
+        : '<h3 style="margin-top:10px">اللي هيفضل زي ما هو</h3><div class="small">اسم النشاط، الاسم، التليفون، العنوان، الرقم الضريبي، اللوجو، كلمة سر التطبيق، البصمة المسجلة، إعداد إظهار المبالغ، ومكتبة الأعطال.</div>') +
+      '<h3 style="margin-top:10px">تبدأ كأنها أول مرة؟</h3>' +
+      '<div class="btnrow"><button type="button" class="btn btn-block' + (RESET.full ? '' : ' btn-primary') + '" data-act="reset-scope" data-full="0">اسيب الإعدادات والقفل (الافتراضي)</button></div>' +
+      '<div class="btnrow"><button type="button" class="btn btn-block' + (RESET.full ? ' btn-primary' : '') + '" data-act="reset-scope" data-full="1">امسح كل حاجة كأن البرنامج جديد</button></div>' +
     '<h3 style="margin-top:10px">الأرقام</h3><div class="small">المهام والفواتير والمشتريات وعروض الأسعار هتبدأ من 1 من جديد.</div></div>' +
-    (syncOn ? '<div class="danger-box">المزامنة مفعّلة على الجهاز ده. لو صفّرت دلوقتي، أول ما المزامنة تشتغل هترجع البيانات من السحابة تاني. اقفل المزامنة من الإعدادات الأول، وبعدها صفّر.</div>'
+    (syncOn ? '<div class="info-box">المزامنة شغالة على الجهاز ده. التصفير بيمسح الجهاز وبيبدأ <b>جيل بيانات جديد</b> في الحساب، فالشغل القديم مش هيرجع من السحابة. أي جهاز تاني (زي الكمبيوتر) هيتوقف ويقولك إن السحابة على جيل تاني، وتختار تنضم للجيل الجديد.</div>'
       : '') +
     (RESET.ready
       ? '<div class="info-box">نزلت النسخة: <bdi class="num">' + esc(RESET.name) + '</bdi><br>اتأكد إن الملف اتحفظ عندك (التنزيلات أو واتساب لنفسك) قبل المسح. لو مش لاقيه، اضغط إلغاء واعمل النسخة تاني.</div>' +
-        '<div class="btnrow"><button class="btn btn-danger btn-block" data-act="reset-wipe"' + (syncOn ? ' disabled' : '') + '>امسح البيانات دلوقتي</button></div>' +
+        '<div class="btnrow"><button class="btn btn-danger btn-block" data-act="reset-wipe">امسح البيانات دلوقتي</button></div>' +
         '<div class="btnrow"><button class="btn btn-block" data-act="reset-cancel">إلغاء</button></div>'
       : '<div class="btnrow"><button class="btn btn-primary btn-block" data-act="reset-backup">نزّل النسخة الاحتياطية وابدأ</button></div>');
 };
@@ -1878,7 +1903,11 @@ ROUTES.settings = function () {
     (s.logo ? '<div style="margin-top:8px"><img src="' + s.logo + '" alt="logo" style="height:64px;border-radius:8px"><button type="button" class="btn btn-sm btn-danger" data-act="logo-del" style="margin-right:8px">حذف اللوجو</button></div>' : '') +
     '</div>' +
     '</div><div class="btnrow"><button class="btn btn-primary btn-block" type="submit"> حفظ الإعدادات</button></div></form>' +
-    moneySettingsHTML() + lockSettingsHTML() + '<div class="card tight"><h3>تصفير البيانات</h3><div class="small muted">يمسح الشغل كله ويبدأ من جديد، ويسيب الإعدادات والقفل. بينزّل نسخة احتياطية الأول.</div><div class="btnrow"><button type="button" class="btn btn-danger btn-block" data-act="go" data-href="#/reset">تصفير البيانات</button></div></div>' + '<div class="card"><h3>عن البرنامج</h3><div class="small muted">نسخة أولى للتجربة — المجد جروب للحلول المكتبية. البيانات على الجهاز ده. الأرقام في كل الشاشات بالإنجليزي.</div></div>';
+    moneySettingsHTML() + lockSettingsHTML() + '<div class="card tight"><h3>تصفير البيانات</h3><div class="small muted">يمسح الشغل كله ويبدأ من جديد، ويسيب الإعدادات والقفل. بينزّل نسخة احتياطية الأول، وبيبدأ جيل بيانات جديد في الحساب فالشغل القديم مش بيرجع.</div><div class="btnrow"><button type="button" class="btn btn-danger btn-block" data-act="go" data-href="#/reset">تصفير البيانات</button></div>' +
+    '<div class="btnrow"><button type="button" class="btn btn-block" data-act="go" data-href="#/cleanup">تنظيف بعد التصفير (تشيل القديم وتسيب الجديد)</button></div></div>' +
+    '<div class="card tight"><h3>المزامنة والرجوع</h3><div class="small muted">لو حصلت مزامنة جابت شغل مش عايزه، تقدر تشوف اللي دخل وترجع زي قبلها.</div><div class="btnrow"><button type="button" class="btn btn-block" data-act="go" data-href="#/lastsync">آخر مزامنة والرجوع</button></div>' +
+    '<div class="btnrow"><button type="button" class="btn btn-block" data-act="print-only">' + (db.settings.printOnly ? 'الجهاز ده للطباعة بس ✓ (اضغط للفك)' : 'خلّي الجهاز ده للطباعة بس') + '</button></div>' +
+    '<div class="tiny muted" style="margin-top:6px">' + (db.settings.printOnly ? 'الجهاز ده مش بيرفع أي حاجة للحساب. عدّل من التليفون.' : 'مناسب للكمبيوتر: يقرأ ويطبع بس، ومش بيرفع أي تعديل للحساب.') + '</div></div>' + '<div class="card"><h3>عن البرنامج</h3><div class="small muted">نسخة أولى للتجربة — المجد جروب للحلول المكتبية. البيانات على الجهاز ده. الأرقام في كل الشاشات بالإنجليزي.</div></div>';
 };
 
 ROUTES.settings.after = function (r) {
@@ -3251,7 +3280,51 @@ function printDocHTML(html) {
 /* ============ SYNC (optional, off by default) ============ */
 /* Nothing here runs unless db.settings.sync.enabled is true and a token exists.
    Without it the app is exactly the local app it has always been. */
-const SYNC_COLLECTIONS = ['items', 'supplies', 'customers', 'sales', 'payments', 'returns', 'jobs', 'faults', 'expenses', 'appointments', 'warranties', 'purchases', 'intakes', 'quotes', 'contracts', 'devices'];
+const SYNC_COLLECTIONS = ['items', 'supplies', 'customers', 'sales', 'payments', 'returns', 'jobs', 'faults', 'expenses', 'appointments', 'warranties', 'purchases', 'intakes', 'quotes', 'contracts', 'devices', 'stocktakes'];
+
+/* ---- data generations: the account keeps one ledger per generation ----
+   A reset starts a new generation, so an older generation can never be merged back in. */
+const SNAPS_KEY = 'almagd.snaps.v1';
+const JOURNAL_KEY = 'almagd.syncjournal.v1';
+const READONLY = { on() { try { return !!(db && db.settings && db.settings.printOnly); } catch (e) { return false; } } };
+const COLL_LABEL = { items: 'أصناف', supplies: 'حركات مخزن', customers: 'عملاء', sales: 'فواتير', payments: 'مدفوعات', returns: 'مرتجعات', jobs: 'مهام', faults: 'أعطال', expenses: 'مصاريف', appointments: 'مواعيد', warranties: 'ضمانات', purchases: 'مشتريات', intakes: 'إيصالات استلام', quotes: 'عروض أسعار', contracts: 'عقود', devices: 'أجهزة', stocktakes: 'جرد' };
+const COUNTER_FOR = { sales: 'invoice', jobs: 'job', purchases: 'purchase', quotes: 'quote', contracts: 'contract', intakes: 'intake', customers: 'customer', stocktakes: 'stocktake' };
+function newGenId() {
+  try { return Array.from(crypto.getRandomValues(new Uint8Array(4)), x => x.toString(16).padStart(2, '0')).join(''); }
+  catch (e) { return Math.random().toString(16).slice(2, 10).padEnd(8, '0'); }
+}
+function dbGen() {
+  if (!db.settings.gen) { db.settings.gen = newGenId(); db.settings.genOwner = false; persistOnly(); }
+  return String(db.settings.gen);
+}
+function genColl(coll, gen) { const g = gen || dbGen(); return g === 'legacy' ? coll : 'g' + g + '_' + coll; }
+function readStore(key, dflt) { try { const raw = localStorage.getItem(key); return raw ? JSON.parse(raw) : dflt; } catch (e) { return dflt; } }
+function writeStore(key, val) { try { localStorage.setItem(key, JSON.stringify(val)); return true; } catch (e) { return false; } }
+function takeSyncSnapshot(label) {
+  const prev = readStore(SNAPS_KEY, []);
+  const entry = { at: new Date().toISOString(), label: label || '', gen: dbGen(), db };
+  if (writeStore(SNAPS_KEY, [entry, ...prev].slice(0, 2))) return true;
+  if (writeStore(SNAPS_KEY, [entry])) return true;
+  return false;
+}
+function syncSnapshots() { return readStore(SNAPS_KEY, []); }
+function syncJournal() { return readStore(JOURNAL_KEY, []); }
+function writeSyncJournal(entry) { writeStore(JOURNAL_KEY, [entry, ...syncJournal()].slice(0, 5)); }
+function localLedgerCount() {
+  let n = 0;
+  SYNC_COLLECTIONS.forEach(k => { n += (db[k] || []).length; });
+  return n;
+}
+function countByColl(plan) { const out = {}; plan.forEach(p => { out[p.coll] = (out[p.coll] || 0) + 1; }); return out; }
+function recountCounters() {
+  const out = Object.assign({}, db.counters || {});
+  Object.keys(COUNTER_FOR).forEach(coll => {
+    let max = 0;
+    (db[coll] || []).forEach(rec => { const m = /(\d+)\s*$/.exec(String(rec.no || '')); if (m) max = Math.max(max, Number(m[1])); });
+    out[COUNTER_FOR[coll]] = max;
+  });
+  return out;
+}
 const SYNC = {
   token: null,
   on: false,
@@ -3262,12 +3335,93 @@ const SYNC = {
   hashOf: {},
   pending: [],
 
+  foreign: null,
   cfg() { return db.settings.sync || {}; },
   ready() { const c = this.cfg(); return !!(c.enabled && c.projectId && c.uid); },
-  path(coll, id) { const c = this.cfg(); return 'projects/' + c.projectId + '/databases/(default)/documents/almagd/' + c.uid + '/' + coll + (id ? '/' + id : ''); },
+  path(coll, id) { return this.pathGen(dbGen(), coll, id); },
+  pathGen(gen, coll, id) { const c = this.cfg(); return 'projects/' + c.projectId + '/databases/(default)/documents/almagd/' + c.uid + '/' + genColl(coll, gen) + (id ? '/' + id : ''); },
+  metaPath(kind) { const c = this.cfg(); const g = dbGen(); return 'projects/' + c.projectId + '/databases/(default)/documents/almagd/' + c.uid + '/' + (g === 'legacy' ? 'meta' : 'g' + g + '_meta') + '/' + kind; },
+  pointerPath() { const c = this.cfg(); return 'projects/' + c.projectId + '/databases/(default)/documents/almagd/' + c.uid + '/meta/current'; },
+
+  /* never merge across generations: a device either shares the account's generation or stops */
+  async checkGen() {
+    if (!this.net || typeof this.net.getDoc !== 'function') return { ok: true };
+    let doc = null;
+    try { doc = await this.net.getDoc(this.pointerPath()); } catch (e) { return { ok: true }; }
+    const remote = doc && doc.data && doc.data.gen ? String(doc.data.gen) : '';
+    let mine = dbGen();
+    if (!remote) {
+      // an account that synced before generations existed keeps working on the old paths
+      let legacy = false;
+      try { legacy = await this.legacyHasData(); } catch (e) { legacy = false; }
+      if (legacy && mine !== 'legacy' && !db.settings.genOwner) { mine = 'legacy'; db.settings.gen = 'legacy'; }
+      try { await this.net.put(this.pointerPath(), { gen: mine }); } catch (e) { }
+      db.settings.genOwner = false; persistOnly();
+      return { ok: true };
+    }
+    if (remote === mine) { db.settings.genOwner = false; persistOnly(); return { ok: true }; }
+    // a device with nothing on it simply joins the account's generation
+    if (!db.settings.genOwner && localLedgerCount() === 0) {
+      db.settings.gen = remote; persistOnly();
+      return { ok: true };
+    }
+    if (db.settings.genOwner) {
+      try { await this.net.put(this.pointerPath(), { gen: mine }); }
+      catch (e) { return { ok: false, error: 'مش قادر أثبت الجيل الجديد في السحابة' }; }
+      db.settings.genOwner = false; persistOnly();
+      return { ok: true };
+    }
+    this.foreign = { gen: remote, at: new Date().toISOString() };
+    return { ok: false, foreign: remote };
+  },
+  async legacyHasData() {
+    if (!this.net || typeof this.net.any !== 'function') return false;
+    const c = this.cfg();
+    for (const coll of ['items', 'customers', 'sales', 'jobs']) {
+      const p = 'projects/' + c.projectId + '/databases/(default)/documents/almagd/' + c.uid + '/' + coll;
+      try { if (await this.net.any(p)) return true; } catch (e) { }
+    }
+    return false;
+  },
+  newGenLocal() {
+    db.settings.gen = newGenId();
+    db.settings.genOwner = true;
+    this.foreign = null;
+    this.hashOf = {};
+    persistOnly();
+    return db.settings.gen;
+  },
+  async publishGen() {
+    if (!this.ready()) return false;
+    try { await this.connect(); await this.net.put(this.pointerPath(), { gen: dbGen() }); db.settings.genOwner = false; persistOnly(); return true; }
+    catch (e) { this.lastError = String(e.message || e); return false; }
+  },
+  /* replace this device's ledger with the account's generation */
+  async adoptGen(gen) {
+    if (!this.ready()) return { ok: false, error: 'المزامنة مش مظبوطة على الجهاز ده' };
+    try { await this.connect(); } catch (e) { return { ok: false, error: String(e.message || e) }; }
+    const data = {};
+    for (const coll of SYNC_COLLECTIONS) {
+      let docs = [];
+      try { docs = await this.net.list(this.pathGen(gen, coll)); }
+      catch (e) { return { ok: false, error: 'مش قادر أقرأ السحابة: ' + String(e.message || e) }; }
+      data[coll] = docs.map(d => d.data).filter(r => r && r.id);
+    }
+    takeSyncSnapshot('قبل الانضمام للجيل');
+    SYNC_COLLECTIONS.forEach(coll => { db[coll] = data[coll]; });
+    db.settings.gen = gen;
+    db.settings.genOwner = false;
+    db.counters = recountCounters();
+    this.hashOf = {};
+    this.foreign = null;
+    persistOnly();
+    let n = 0; SYNC_COLLECTIONS.forEach(c => { n += data[c].length; });
+    return { ok: true, count: n };
+  },
 
   /* stamp and diff: called from saveDB */
   markChanges() {
+    if (READONLY.on()) return [];
     const now = new Date().toISOString();
     const changed = [];
     const plain = (rec) => JSON.stringify(rec, (k, v) => (k === 'updatedAt' ? undefined : v));
@@ -3293,10 +3447,10 @@ const SYNC = {
     return { ok: true };
   },
 
-  /* pull every record newer than the last pull, merge per record, never delete */
+  /* plan the merge first, snapshot what is here, then apply it and keep a ledger of it */
   async pullAll() {
     const c = this.cfg();
-    const out = { pulled: 0, conflicts: 0 };
+    const plan = [];
     for (const coll of SYNC_COLLECTIONS) {
       let docs = [];
       try { docs = await this.net.list(this.path(coll)); } catch (e) { this.lastError = String(e.message || e); continue; }
@@ -3304,22 +3458,33 @@ const SYNC = {
         const rec = d.data;
         if (!rec || !rec.id) return;
         const local = (db[coll] || []).find(x => x.id === rec.id);
-        if (!local) { db[coll] = db[coll] || []; db[coll].push(rec); out.pulled++; return; }
+        if (!local) { plan.push({ coll, rec, add: true }); return; }
         const lu = Date.parse(local.updatedAt || 0) || 0;
         const ru = Date.parse(rec.updatedAt || 0) || 0;
         const differs = JSON.stringify(rec) !== JSON.stringify(local);
         const remoteDelete = coll === 'supplies' && rec.deletedAt && !local.deletedAt;
         const staleActiveCopy = coll === 'supplies' && local.deletedAt && !rec.deletedAt;
         if (staleActiveCopy) delete this.hashOf[coll + '/' + rec.id];
-        if (differs && !staleActiveCopy && (remoteDelete || ru >= lu)) { Object.assign(local, rec); out.pulled++; out.conflicts++; }
+        // an equal timestamp means this device's own edit wins (it was just stamped); a remote delete still wins
+        if (differs && !staleActiveCopy && ((remoteDelete && ru >= lu) || ru > lu)) plan.push({ coll, rec, add: false });
       });
     }
-    if (out.pulled) { persistOnly(); }
-    return out;
+    if (!plan.length) return { pulled: 0, conflicts: 0, added: 0 };
+    const snap = takeSyncSnapshot('قبل المزامنة');
+    const added = plan.filter(p => p.add).length;
+    plan.forEach(p => {
+      if (p.add) { db[p.coll] = db[p.coll] || []; db[p.coll].push(p.rec); return; }
+      const local = (db[p.coll] || []).find(x => x.id === p.rec.id);
+      if (local) Object.assign(local, p.rec);
+    });
+    writeSyncJournal({ at: new Date().toISOString(), gen: dbGen(), pulled: plan.length, added, changed: plan.length - added, snap, colls: countByColl(plan), ids: plan.slice(0, 800).map(p => p.coll + '/' + p.rec.id) });
+    persistOnly();
+    return { pulled: plan.length, conflicts: plan.length - added, added };
   },
 
-  async pushDirty() {
-    const changed = this.markChanges();
+  async pushDirty(staged) {
+    if (READONLY.on()) return 0;
+    const changed = staged || this.markChanges();
     let pushed = 0;
     for (const ch of changed) {
       const rec = (db[ch.coll] || []).find(x => x.id === ch.id);
@@ -3335,8 +3500,16 @@ const SYNC = {
     this.busy = true;
     try {
       await this.connect();
+      // stamp what this device changed before pulling, so its own unsynced edits win the merge
+      const staged = this.markChanges();
+      const g = await this.checkGen();
+      if (!g.ok) {
+        if (g.foreign) { persistOnly(); return { foreign: g.foreign }; }
+        this.lastError = g.error || 'مشكلة في جيل البيانات';
+        return { error: this.lastError };
+      }
       const pulled = await this.pullAll();
-      const pushed = await this.pushDirty();
+      const pushed = await this.pushDirty(staged);
       this.lastPull = Date.now();
       db.settings.sync.lastSync = new Date().toISOString();
       persistOnly();
@@ -3349,6 +3522,7 @@ const SYNC = {
 
   /* first sign-in: push everything already on the phone up to the account */
   async pushEverything() {
+    if (READONLY.on()) return 0;
     await this.connect();
     let n = 0;
     for (const coll of SYNC_COLLECTIONS) {
@@ -3367,7 +3541,7 @@ const SYNC = {
     const c = this.cfg();
     if (!this.ready() || !Number.isSafeInteger(floor) || floor < 0) return null;
     this.net = this.net || makeNet(c);
-    const docPath = 'projects/' + c.projectId + '/databases/(default)/documents/almagd/' + c.uid + '/meta/' + kind;
+    const docPath = this.metaPath(kind);
     for (let attempt = 0; attempt < 3; attempt++) {
       let cur = 0, etag = null;
       try {
@@ -3422,6 +3596,20 @@ function makeNet(cfg) {
       const d = dec(j);
       const v = d && d.data ? num(d.data.v) : 0;
       return { value: v, etag: j.updateTime };
+    },
+    async any(path) {
+      const r = await fetch(base + path + '?pageSize=1&key=' + cfg.apiKey, { headers: hdr(), signal: AbortSignal.timeout(4500) });
+      if (!r.ok) throw new Error('any ' + r.status);
+      const j = await r.json();
+      return (j.documents || []).length > 0;
+    },
+    async getDoc(path) {
+      const r = await fetch(base + path + '?key=' + cfg.apiKey, { headers: hdr(), signal: AbortSignal.timeout(4500) });
+      if (r.status === 404) return null;
+      if (!r.ok) throw new Error('get ' + r.status);
+      const j = await r.json();
+      const d = dec(j);
+      return { data: d && d.data ? d.data : null, updateTime: j.updateTime };
     },
     async put(path, rec) {
       const r = await fetch(base + path + '?key=' + cfg.apiKey, { method: 'PATCH', headers: hdr(), signal: AbortSignal.timeout(4500), body: JSON.stringify(enc(rec)) });
@@ -3606,7 +3794,7 @@ async function remoteHasData() {
   if (!c.uid) return false;
   const net = SYNC.net || (SYNC.net = makeNet({ apiKey: FIREBASE_CONFIG.apiKey }));
   for (const coll of SYNC_COLLECTIONS) {
-    const p = 'projects/' + FIREBASE_CONFIG.projectId + '/databases/(default)/documents/almagd/' + c.uid + '/' + coll;
+    const p = SYNC.path(coll);
     try {
       const r = await fetch('https://firestore.googleapis.com/v1/' + p + '?pageSize=1&key=' + FIREBASE_CONFIG.apiKey, { headers: { 'Authorization': 'Bearer ' + (SYNC.token || '') } });
       if (r.status === 403) return null;
@@ -3638,7 +3826,7 @@ window.addEventListener('online', () => { const c = syncCfg(); if (c.enabled && 
 const saveDBLocal = saveDB;
 saveDB = function () {
   const r = saveDBLocal();
-  if (r) scheduleSync();
+  if (r && !READONLY.on()) scheduleSync();
   return r;
 };
 
@@ -3687,7 +3875,12 @@ ROUTES.account = function () {
       '<div class="btnrow"><button class="btn btn-primary btn-block" data-act="sync-enable">شغل المزامنة</button></div>' +
       '<div class="btnrow"><button class="btn btn-block" data-act="auth-out">تسجيل الخروج</button></div></div>';
   }
-  const r = head('الحساب والمزامنة', 'اختياري — البرنامج شغال من غيره') + body +
+  const genBox = SYNC.foreign
+    ? '<div class="card"><div class="danger-box">الحساب دلوقتي على <b>جيل بيانات</b> مختلف عن اللي على الجهاز ده. عشان كده المزامنة واقفة ومش بتدمج حاجة.</div>' +
+      '<div class="btnrow"><button class="btn btn-primary btn-block" data-act="go" data-href="#/gen">شوف الاختيارات</button></div></div>'
+    : '';
+  const r = head('الحساب والمزامنة', 'اختياري — البرنامج شغال من غيره') + genBox + body +
+    (READONLY.on() ? '<div class="card tight"><div class="info-box">الجهاز ده متظبّط <b>للطباعة بس</b>: بيقرأ ويطبع، ومش بيرفع أي تعديل للحساب.</div></div>' : '') +
     '<div class="card tight"><div class="tiny muted">مع المزامنة، رقم فاتورة البيع والمهمة بيطلع من الحساب. من غير نت بيتحفظ مرجع مؤقت، والرقم النهائي بيظهر لما المزامنة تتم. حدّث التطبيق على كل أجهزتك قبل ما تسجل من جهاز تاني.</div></div>';
   if (signed && !c.decided) setTimeout(async () => {
     const el = document.getElementById('remote-count');
@@ -3747,6 +3940,13 @@ document.addEventListener('click', async function (e) {
     persistOnly();
     SYNC.lastError = '';
     const out = await SYNC.syncNow();
+    if (out && out.foreign) {
+      t.disabled = false;
+      persistOnly();
+      toast('الحساب على جيل بيانات تاني. اختار تنضم أو تكمل لوحدك.', true);
+      go('#/gen');
+      return;
+    }
     const failed = !!(out && out.error);
     if (failed) { c.enabled = false; c.decided = false; persistOnly(); }
     else LOCK.linkIfMissing();
@@ -3761,6 +3961,7 @@ document.addEventListener('click', async function (e) {
     const out = await SYNC.syncNow();
     await flushPendingNos();
     t.disabled = false;
+    if (out && out.foreign) { toast('الحساب على جيل بيانات تاني. اختار تنضم أو تكمل لوحدك.', true); go('#/gen'); return; }
     const left = FLUSH.left || 0;
     toast(out && out.error ? 'حصلت مشكلة: ' + out.error : left ? 'اتزامنت، بس فيه ' + fmt(left) + ' رقم مؤقت ما اتحولش (' + flushReasonText() + '). تقدر تثبته من المهمة نفسها.' : 'تمام، اتزامنت', !!(out && out.error));
     render();
@@ -4264,6 +4465,258 @@ function setInvoiceDueDate(s, date) {
   db.sales[db.sales.indexOf(s)] = old;
   return false;
 }
+/* ============ DATA GENERATIONS, SYNC UNDO, CLEANUP, PRINT-ONLY ============ */
+const CLEAN = { date: '', name: '', ready: false, ids: null };
+
+function recDate(rec) { return String(rec.date || '').slice(0, 10); }
+function stampOf(rec) { return String(rec.updatedAt || rec.createdAt || rec.date || ''); }
+function cleanCutoff(dateStr) {
+  if (!dateStr) return '';
+  const d = new Date(dateStr + 'T00:00:00');
+  return isNaN(d.getTime()) ? '' : d.toISOString();
+}
+function cleanDefaultDate() {
+  const r = db.settings.lastResetAt;
+  if (r && /^\d{4}-\d{2}-\d{2}/.test(String(r))) return String(r).slice(0, 10);
+  return todayISO();
+}
+/* records a sync pulled in after the last reset, by exact id */
+function cleanJournalIds() {
+  const since = String(db.settings.lastResetAt || '');
+  const out = [];
+  syncJournal().forEach(e => {
+    if (since && String(e.at || '') < since) return;
+    (e.ids || []).forEach(x => out.push(x));
+  });
+  return out;
+}
+/* dated records older than the cutoff date (a fallback for merges that happened before this build) */
+function cleanDatedBefore(cutoffDate) {
+  const out = [];
+  if (!cutoffDate) return out;
+  SYNC_COLLECTIONS.forEach(coll => {
+    (db[coll] || []).forEach(rec => {
+      const d = recDate(rec);
+      if (!d || d.length < 10) return;
+      if (d < cutoffDate) out.push(coll + '/' + rec.id);
+    });
+  });
+  return out;
+}
+function cleanPlan() {
+  const date = CLEAN.date || cleanDefaultDate();
+  const ids = new Set(cleanDatedBefore(date));
+  cleanJournalIds().forEach(x => ids.add(x));
+  const byColl = {};
+  ids.forEach(k => { const coll = k.split('/')[0]; byColl[coll] = (byColl[coll] || 0) + 1; });
+  return { date, ids: Array.from(ids), byColl };
+}
+
+ROUTES.lastsync = function () {
+  const j = syncJournal();
+  const snaps = syncSnapshots();
+  const gen = dbGen();
+  const entries = j.length ? j.map(e => {
+    const parts = Object.keys(e.colls || {}).map(k => (COLL_LABEL[k] || k) + ' ' + fmt(e.colls[k])).join(' • ');
+    const t = new Date(e.at);
+    return '<div class="card tight"><div class="small"><b class="num">' + fmtDate(String(e.at).slice(0, 10)) + ' — ' + t.toTimeString().slice(0, 5) + '</b></div>' +
+      '<div class="small">دخل <b class="num">' + fmt(e.added || 0) + '</b> جديد، واتغيّر <b class="num">' + fmt(e.changed || 0) + '</b></div>' +
+      (parts ? '<div class="tiny muted">' + esc(parts) + '</div>' : '') +
+      (e.snap === false ? '<div class="tiny muted">النسخة اللي قبل المزامنة ما اتخدتش (ذاكرة الجهاز ممتلئة)</div>' : '') + '</div>';
+  }).join('') : emptyBox('مفيش مزامنة مسجلة على الجهاز ده');
+  const snapRows = snaps.length ? snaps.map((s, i) => {
+    const t = new Date(s.at);
+    return '<button class="row-item" data-act="snap-restore" data-i="' + i + '"><div class="grow">' +
+      '<div class="name num">' + fmtDate(String(s.at).slice(0, 10)) + ' — ' + t.toTimeString().slice(0, 5) + '</div>' +
+      '<div class="meta">' + esc(s.label || 'نسخة') + '</div></div><span class="chev">‹</span></button>';
+  }).join('') : emptyBox('مفيش نسخة محفوظة على الجهاز');
+  return head('آخر مزامنة والرجوع', 'تشوف اللي دخل، وترجع زي قبلها') +
+    '<div class="card tight"><div class="dl">' +
+    '<dt>جيل البيانات على الجهاز</dt><dd class="num">' + esc(gen) + '</dd>' +
+    '<dt>آخر مزامنة</dt><dd class="num">' + (syncCfg().lastSync ? fmtDate(String(syncCfg().lastSync).slice(0, 10)) + ' — ' + new Date(syncCfg().lastSync).toTimeString().slice(0, 5) : 'لسه') + '</dd>' +
+    '<dt>المزامنة</dt><dd>' + (syncCfg().enabled ? 'شغالة' : 'مقفولة') + '</dd>' +
+    '</div>' + (SYNC.foreign ? '<div class="danger-box" style="margin-top:8px">الحساب على جيل مختلف، فالمزامنة واقفة. <button class="btn btn-sm" data-act="go" data-href="#/gen">شوف الاختيارات</button></div>' : '') + '</div>' +
+    '<div class="section">اللي دخل من المزامنة</div>' + entries +
+    '<div class="section">نسخ الجهاز</div>' + snapRows +
+    '<div class="card tight"><div class="tiny muted">الرجوع بيرجّع بيانات الجهاز زي ما كانت قبل المزامنة. لو المزامنة شغالة، الشغل القديم ممكن يرجع تاني من السحابة — عشان كده الأضمن: اقفل المزامنة، ارجع، وبعدها ابدأ جيل جديد من «تنظيف بعد التصفير».</div></div>';
+};
+
+ROUTES.gen = function () {
+  const f = SYNC.foreign;
+  if (!f) return head('جيل البيانات', '') + '<div class="card">' + emptyBox('مفيش اختلاف في جيل البيانات') + '</div>' +
+    '<div class="btnrow"><button class="btn btn-primary btn-block" data-act="go" data-href="#/account">الحساب والمزامنة</button></div>';
+  return head('الحساب على جيل بيانات تاني', 'مفيش دمج تلقائي — انت اللي تختار') +
+    '<div class="danger-box">الحساب فيه شغل من <b>جيل بيانات</b> مختلف عن اللي على الجهاز ده. البرنامج وقف المزامنة ومدمجش حاجة، عشان ما يرجّعش شغل قديم انت مش عايزه.</div>' +
+    '<div class="card tight"><div class="dl"><dt>الجيل اللي على الحساب</dt><dd class="num">' + esc(f.gen) + '</dd><dt>الجيل اللي على الجهاز</dt><dd class="num">' + esc(dbGen()) + '</dd></div></div>' +
+    '<div class="card tight"><h3>انضم للجيل اللي في الحساب</h3><div class="small muted">بيجيب اللي في الحساب على الجهاز ده. اللي على الجهاز هيتشال (بعد ما ينزل نسخة احتياطية الأول). مناسب للكمبيوتر لما التليفون يبقى هو الأصل.</div>' +
+    '<div class="btnrow"><button class="btn btn-primary btn-block" data-act="gen-join">انضم للجيل اللي في الحساب</button></div></div>' +
+    '<div class="card tight"><h3>عايز تحتفظ بأصناف الجهاز ده؟</h3><div class="small muted">لو ضفت أصناف على الجهاز ده وعايز تبدأ نضيف على جهاز تاني، صدّرها الأول، وبعدين انضم للجيل الجديد واستوردها هناك من الإعدادات ← تنظيف بعد التصفير.</div>' +
+    '<div class="btnrow"><button class="btn btn-block" data-act="items-export">صدّر أصناف الجهاز ده</button></div></div>' +
+    '<div class="card tight"><h3>خلّي الجهاز ده هو الأصل</h3><div class="small muted">بيرفع اللي على الجهاز ده كجيل جديد، والأجهزة التانية هتحتاج تنضم له. مناسب لو الجهاز ده فيه الشغل الصح.</div>' +
+    '<div class="btnrow"><button class="btn btn-block" data-act="gen-keep">خلّي الجهاز ده هو الأصل</button></div></div>' +
+    '<div class="btnrow"><button class="btn btn-block" data-act="sync-off">اقفل المزامنة وسيبها بعدين</button></div>';
+};
+
+ROUTES.cleanup = function () {
+  const plan = cleanPlan();
+  const total = plan.ids.length;
+  const rows = Object.keys(plan.byColl).sort().map(k => '<dt>' + esc(COLL_LABEL[k] || k) + '</dt><dd class="num">' + fmt(plan.byColl[k]) + '</dd>').join('');
+  return head('تنظيف بعد التصفير', 'تشيل القديم وتسيب اللي عملته بعد التصفير') +
+    '<div class="card tight"><div class="small">التنظيف بيشيل السجلات اللي <b>دخلت من المزامنة بعد التصفير</b>، وأي سجل <b>تاريخه قبل</b> التاريخ اللي تحت. اللي عملته بعد التصفير بيبقى زي ما هو، وبعد التنظيف بيبدأ <b>جيل بيانات جديد</b> فمستحيل القديم يرجع من السحابة.</div>' +
+    '<div class="field" style="margin-top:10px"><label>امسح كل اللي تاريخه قبل</label><input type="date" id="clean-date" value="' + esc(plan.date) + '"></div>' +
+    '<div class="btnrow"><button class="btn btn-block" data-act="clean-preview">احسب اللي هيتشال</button></div></div>' +
+    '<div class="card tight"><div class="dl"><dt>هيتشال</dt><dd class="num">' + fmt(total) + ' سجل</dd>' + rows + '</div>' +
+    (total ? '' : '<div class="small muted" style="margin-top:8px">مفيش حاجة هتتشال بالتاريخ ده. غيّر التاريخ لو القديم بتاريخ تاني.</div>') + '</div>' +
+    (total ? (CLEAN.ready
+      ? '<div class="info-box">نزلت النسخة: <bdi class="num">' + esc(CLEAN.name) + '</bdi><br>اتأكد إن الملف اتحفظ عندك قبل التنظيف.</div>' +
+        '<div class="btnrow"><button class="btn btn-danger btn-block" data-act="clean-go">امسح القديم وابدأ جيل جديد</button></div>'
+      : '<div class="btnrow"><button class="btn btn-primary btn-block" data-act="clean-step1">نزّل نسخة احتياطية وابدأ</button></div>') : '') +
+    '<div class="card tight"><h3>نقل الأصناف بين الأجهزة</h3><div class="small muted">لو ضفت أصناف على جهاز وعايز تبدأ نضيف على جهاز تاني: صدّر الأصناف من هنا، وبعد التصفير استورد الملف هناك.</div>' +
+    '<div class="btnrow"><button class="btn btn-block" data-act="items-export">صدّر أصناف الجهاز ده</button></div>' +
+    '<div class="btnrow"><button class="btn btn-block" data-act="items-import-pick">استورد ملف أصناف (بيضيف، مش بيستبدل)</button></div>' +
+    '<input type="file" id="items-file" accept=".json,application/json" data-change="items-import" style="display:none">' +
+    '<div class="tiny muted" id="items-import-note"></div></div>';
+};
+
+/* ---- handlers ---- */
+document.addEventListener('click', function (e) {
+  const t = e.target.closest('[data-act]');
+  if (!t || LOCK.locked()) return;
+  const a = t.dataset.act;
+
+  if (a === 'print-only') {
+    db.settings.printOnly = !db.settings.printOnly;
+    persistOnly();
+    toast(db.settings.printOnly ? 'الجهاز ده بقى للطباعة بس — مش بيرفع أي حاجة للحساب' : 'الجهاز ده بقى يزامن عادي');
+    render();
+    return;
+  }
+  if (a === 'snap-restore') {
+    const snaps = syncSnapshots();
+    const s = snaps[parseInt(t.dataset.i, 10)];
+    if (!s || !s.db) return toast('النسخة دي مش موجودة', true);
+    if (!confirm('ترجع بيانات الجهاز زي ' + fmtDate(String(s.at).slice(0, 10)) + ' — ' + new Date(s.at).toTimeString().slice(0, 5) + '؟')) return;
+    SYNC_COLLECTIONS.forEach(coll => { db[coll] = (s.db[coll] || []).map(r => JSON.parse(JSON.stringify(r))); });
+    db.counters = Object.assign({}, db.counters, s.db.counters || {});
+    SYNC.hashOf = {};
+    if (!saveDB()) return toast('الرجوع ما اتحفظش', true);
+    toast('رجعت بيانات الجهاز زي قبل المزامنة');
+    go('#/lastsync');
+    return;
+  }
+  if (a === 'gen-join') {
+    const f = SYNC.foreign;
+    if (!f) return toast('مفيش جيل مختلف', true);
+    if (!confirm('هنجيب شغل الحساب (الجيل ' + f.gen + ') على الجهاز ده، واللي عليه هيتشال بعد ما ينزل نسخة. نكمل؟')) return;
+    if (!writeBackupFile()) return toast('النسخة ما نزلتش. جرب تاني', true);
+    t.disabled = true;
+    SYNC.adoptGen(f.gen).then(r => {
+      t.disabled = false;
+      if (!r.ok) return toast(r.error || 'الانضمام ما تمش', true);
+      toast('اتنقلت على جيل الحساب (' + fmt(r.count) + ' سجل)');
+      go('#/home');
+    });
+    return;
+  }
+  if (a === 'gen-keep') {
+    if (!confirm('هيتم رفع اللي على الجهاز ده كجيل جديد، والأجهزة التانية هتحتاج تنضم له. نكمل؟')) return;
+    if (!writeBackupFile()) return toast('النسخة ما نزلتش. جرب تاني', true);
+    db.settings.genOwner = true;
+    persistOnly();
+    t.disabled = true;
+    SYNC.syncNow().then(out => {
+      t.disabled = false;
+      if (out && out.error) return toast(out.error, true);
+      toast('الجهاز ده بقى الأصل');
+      go('#/home');
+    });
+    return;
+  }
+  if (a === 'clean-preview') {
+    const el = document.getElementById('clean-date');
+    const d = el && el.value ? el.value : cleanDefaultDate();
+    CLEAN.date = d; CLEAN.ready = false;
+    render();
+    return;
+  }
+  if (a === 'clean-step1') {
+    const el = document.getElementById('clean-date');
+    if (el && el.value) CLEAN.date = el.value;
+    if (!writeBackupFile()) return toast('النسخة ما نزلتش. جرب تاني', true);
+    CLEAN.name = backupFileName();
+    CLEAN.ready = true;
+    render();
+    return;
+  }
+  if (a === 'clean-go') {
+    const plan = cleanPlan();
+    if (!plan.ids.length) return toast('مفيش حاجة تتشال', true);
+    if (!confirm('هيتشال ' + fmt(plan.ids.length) + ' سجل، وبعدها بيبدأ جيل بيانات جديد. نكمل؟')) return;
+    const drop = new Set(plan.ids);
+    SYNC_COLLECTIONS.forEach(coll => {
+      db[coll] = (db[coll] || []).filter(rec => !drop.has(coll + '/' + rec.id));
+    });
+    db.counters = recountCounters();
+    db.settings.lastResetAt = new Date().toISOString();
+    SYNC.newGenLocal();
+    CLEAN.ready = false; CLEAN.name = ''; CLEAN.date = '';
+    if (!saveDB()) return toast('التنظيف ما اتحفظش', true);
+    toast('اتشال ' + fmt(drop.size) + ' سجل، وبدأ جيل جديد');
+    SYNC.publishGen();
+    go('#/stock');
+    return;
+  }
+  if (a === 'items-import-pick') {
+    const f = document.getElementById('items-file');
+    if (f) f.click();
+    return;
+  }
+  if (a === 'items-export') {
+    const data = { kind: 'almagd-items', at: new Date().toISOString(), items: db.items || [] };
+    const blob = new Blob([JSON.stringify(data, null, 1)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a2 = document.createElement('a');
+    a2.href = url;
+    a2.download = 'almagd-items-' + todayISO() + '.json';
+    document.body.appendChild(a2);
+    a2.click();
+    setTimeout(() => { URL.revokeObjectURL(url); a2.remove(); }, 1500);
+    toast('نزل ملف الأصناف: ' + a2.download);
+    return;
+  }
+}, true);
+
+document.addEventListener('change', function (e) {
+  const t = e.target;
+  if (!t || t.dataset.change !== 'items-import') return;
+  const file = t.files && t.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = function () {
+    let data = null;
+    try { data = JSON.parse(reader.result); } catch (err) { return toast('الملف مش ملف أصناف صحيح', true); }
+    if (!data || !Array.isArray(data.items)) return toast('الملف مش ملف أصناف صحيح', true);
+    let added = 0, skipped = 0;
+    data.items.forEach(it => {
+      if (!it || !it.name) return;
+      const code = String(it.code || '').trim().toLowerCase();
+      const exists = (db.items || []).some(x =>
+        (code && String(x.code || '').trim().toLowerCase() === code) ||
+        String(x.name || '').trim() === String(it.name).trim());
+      if (exists) { skipped++; return; }
+      db.items.push({
+        id: uid(), code: String(it.code || ''), name: String(it.name), cat: String(it.cat || ''),
+        unit: String(it.unit || 'قطعة'), price: num(it.price), cost: num(it.cost), min: num(it.min),
+        opening: num(it.opening), model: String(it.model || ''), note: String(it.note || '')
+      });
+      added++;
+    });
+    saveDB();
+    toast('اتضاف ' + fmt(added) + ' صنف' + (skipped ? '، و' + fmt(skipped) + ' موجود بالفعل' : ''));
+    render();
+  };
+  reader.readAsText(file);
+});
 /* ============ PRINT DOCUMENTS ============ */
 function docHead(title, sub) {
   const s = db.settings;
@@ -4758,6 +5211,12 @@ document.addEventListener('click', async function (e) {
   if (a === 'warranty-filter') { ROUTES.warranties.f = t.dataset.f; render(); return; }
   if (a === 'warranty-preset') { const inp = document.querySelector('form[data-form="warranty"] input[name="months"]'); if (inp) inp.value = t.dataset.m; return; }
   if (a === 'backup-export') { exportBackup(); return; }
+  if (a === 'reset-scope') {
+    RESET.full = t.dataset.full === '1';
+    RESET.ready = false; RESET.name = '';
+    render();
+    return;
+  }
   if (a === 'reset-backup') {
     if (RESET.ready) return;
     try { RESET.name = writeBackupFile(); RESET.ready = true; toast('نزلت النسخة: ' + RESET.name); }
@@ -4766,7 +5225,7 @@ document.addEventListener('click', async function (e) {
   }
   if (a === 'reset-wipe') {
     if (!RESET.ready || !RESET.name) return toast('نزّل النسخة الأول.', true);
-    if (!confirm('مسح كل البيانات دلوقتي؟\nالنسخة اللي نزلت: ' + RESET.name + '\nمفيش رجوع بعد كده غير من الملف ده.')) return;
+    if (!confirm('مسح كل البيانات دلوقتي؟\n' + (RESET.full ? 'كمان الاسم والتليفون واللوجو وكلمة السر والبصمة هيتشالوا (كأن البرنامج جديد).\n' : 'الإعدادات والقفل هيفضلوا زي ما هما.\n') + 'النسخة اللي نزلت: ' + RESET.name + '\nمفيش رجوع بعد كده غير من الملف ده.')) return;
     resetWipeNow();
     if (!saveDB()) { toast('المسح ما اتحفظش. البيانات زي ما هي.', true); return; }
     toast('اتمسحت البيانات. النسخة محفوظة في ' + (RESET.name || 'الملف اللي نزل'));
@@ -5133,9 +5592,15 @@ function handleImport(file) {
       'مدفوعات: ' + c('payments') + ' • مرتجعات: ' + c('returns') + '\n\n' +
       'الاسترجاع هيستبدل كل البيانات الحالية باللي في الملف. تكمل؟';
     if (!confirm(msg)) return;
+    const keepSync = JSON.parse(JSON.stringify(syncCfg()));
     db = Object.assign(JSON.parse(JSON.stringify(BLANK)), data);
     db.settings = Object.assign({}, BLANK.settings, data.settings || {});
+    db.settings.sync = Object.assign({}, db.settings.sync || {}, keepSync);
     db.counters = Object.assign({}, BLANK.counters, data.counters || {});
+    db.settings.gen = newGenId();
+    db.settings.genOwner = false;
+    SYNC.foreign = null;
+    SYNC.hashOf = {};
     saveDB();
     toast('اترجعت النسخة');
     go('#/home');
