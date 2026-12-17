@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#0d5c63">
 <meta name="mobile-web-app-capable" content="yes">
-<meta name="almagd-build" content="v32-2026-12-17">
+<meta name="almagd-build" content="v33-2026-12-17">
 <title>المجد جروب - إدارة الشغل</title>
 <style>
 :root{
@@ -3456,11 +3456,37 @@ const SYNC = {
     }
     return false;
   },
+  idx: {},
+  /* one index document per collection: the ids this account has written in this generation.
+     A pull can then work by reading the index and fetching each record, without listing. */
+  idxGen: '',
+  syncIdxGen() { if (this.idxGen !== dbGen()) { this.idx = {}; this.idxGen = dbGen(); } },
+  async readIndex(coll) {
+    this.syncIdxGen();
+    if (this.idx[coll]) return Array.from(this.idx[coll]);
+    if (!this.net || typeof this.net.getDoc !== 'function') return [];
+    try {
+      const d = await this.net.getDoc(this.metaPath('idx_' + coll));
+      const ids = d && d.data && Array.isArray(d.data.ids) ? d.data.ids.filter(x => typeof x === 'string' && x) : [];
+      if (ids.length) this.idx[coll] = new Set(ids);
+      return ids;
+    } catch (e) { return []; }
+  },
+  async writeIndex(coll, ids) {
+    this.syncIdxGen();
+    const set = this.idx[coll] || new Set();
+    (ids || []).forEach(id => { if (id) set.add(id); });
+    this.idx[coll] = set;
+    if (!set.size) return true;
+    try { await this.net.put(this.metaPath('idx_' + coll), { ids: Array.from(set) }); return true; }
+    catch (e) { syncLogAdd({ dir: 'up', coll, count: 0, ok: false, error: 'مؤشر الفهرسة: ' + String(e.message || e) }); return false; }
+  },
   newGenLocal() {
     db.settings.gen = newGenId();
     db.settings.genOwner = true;
     this.foreign = null;
     this.hashOf = {};
+    this.idx = {};
     persistOnly();
     return db.settings.gen;
   },
@@ -3486,6 +3512,7 @@ const SYNC = {
     db.settings.genOwner = false;
     db.counters = recountCounters();
     this.hashOf = {};
+    this.idx = {};
     this.foreign = null;
     persistOnly();
     let n = 0; SYNC_COLLECTIONS.forEach(c => { n += data[c].length; });
@@ -3526,11 +3553,28 @@ const SYNC = {
     const plan = [];
     const dead = tombstoneIndex();
     const failed = [];
-    let docsSeen = 0;
+    const healIndex = {};
+    let docsSeen = 0, idxUsed = 0, idxSeen = 0;
     for (const coll of SYNC_COLLECTIONS) {
       let docs = [];
-      try { docs = await this.net.list(this.path(coll)); }
-      catch (e) { const msg = String(e.message || e); this.lastError = msg; failed.push(msg); continue; }
+      const idxIds = await this.readIndex(coll);
+      if (idxIds.length) {
+        idxUsed++; idxSeen += idxIds.length;
+        for (const id of idxIds) {
+          try { const d = await this.net.getDoc(this.path(coll, id)); if (d && d.data) docs.push({ id, data: d.data }); }
+          catch (e) { failed.push(String(e.message || e)); }
+        }
+        if (!docs.length) {
+          // the index is stale or points somewhere else: fall back to listing and rebuild it
+          try { docs = await this.net.list(this.path(coll)); } catch (e) { failed.push(String(e.message || e)); }
+          if (docs.length) healIndex[coll] = docs.map(d => d.id);
+        }
+      } else {
+        try { docs = await this.net.list(this.path(coll)); }
+        catch (e) { const msg = String(e.message || e); this.lastError = msg; failed.push(msg); continue; }
+        // list() still works: rebuild the index from what it returned so the next pull does not need it
+        if (docs.length) healIndex[coll] = docs.map(d => d.id);
+      }
       docsSeen += docs.length;
       docs.forEach(d => {
         const rec = d.data;
@@ -3549,10 +3593,11 @@ const SYNC = {
         if (differs && !staleActiveCopy && ((remoteDelete && ru >= lu) || ru > lu)) plan.push({ coll, rec, add: false });
       });
     }
-    if (failed.length) syncLogAdd({ dir: 'down', coll: 'كل الأنواع', count: 0, docs: docsSeen, ok: false, error: failed[0] + (failed.length > 1 ? ' (فشل ' + failed.length + ' نوع)' : '') });
+    if (Object.keys(healIndex).length) { for (const coll of Object.keys(healIndex)) await this.writeIndex(coll, healIndex[coll]); }
+    if (failed.length) syncLogAdd({ dir: 'down', coll: 'كل الأنواع', count: 0, docs: docsSeen, idx: idxSeen, ok: false, error: failed[0] + (failed.length > 1 ? ' (فشل ' + failed.length + ' نوع)' : '') });
     if (!plan.length) {
-      if (!failed.length) syncLogAdd({ dir: 'down', coll: 'كل الأنواع', count: 0, docs: docsSeen, ok: true });
-      return { pulled: 0, conflicts: 0, added: 0, docs: docsSeen };
+      if (!failed.length) syncLogAdd({ dir: 'down', coll: 'كل الأنواع', count: 0, docs: docsSeen, idx: idxSeen, ok: true });
+      return { pulled: 0, conflicts: 0, added: 0, docs: docsSeen, idx: idxSeen, idxUsed };
     }
     const snap = takeSyncSnapshot('قبل المزامنة');
     const added = plan.filter(p => p.add).length;
@@ -3562,13 +3607,15 @@ const SYNC = {
       if (local) Object.assign(local, p.rec);
     });
     const downCounts = countByColl(plan);
-    syncLogAdd({ dir: 'down', coll: 'كل الأنواع', count: plan.length, docs: docsSeen, ok: true });
+    const infos = (typeof this.net.listInfo === 'function' ? this.net.listInfo() : []);
+    const info = infos.find(i => i.raw > 0) || infos[0] || null;
+    syncLogAdd({ dir: 'down', coll: 'كل الأنواع', count: plan.length, docs: docsSeen, idx: idxSeen, ok: true, url: info ? info.url : '', raw: info ? info.raw : docsSeen, fields: info ? info.fields : [] });
     Object.keys(downCounts).forEach(coll => syncLogAdd({ dir: 'down', coll, count: downCounts[coll], ok: true }));
     plan.forEach(p => { this.hashOf[p.coll + '/' + p.rec.id] = JSON.stringify(p.rec, (k, v) => (k === 'updatedAt' ? undefined : v)); });
     applyTombstones();
     writeSyncJournal({ at: new Date().toISOString(), gen: dbGen(), pulled: plan.length, added, changed: plan.length - added, snap, colls: countByColl(plan), ids: plan.slice(0, 800).map(p => p.coll + '/' + p.rec.id) });
     persistOnly();
-    return { pulled: plan.length, conflicts: plan.length - added, added, docs: docsSeen };
+    return { pulled: plan.length, conflicts: plan.length - added, added, docs: docsSeen, idx: idxSeen, idxUsed };
   },
 
   async pushDirty(staged) {
@@ -3582,7 +3629,11 @@ const SYNC = {
       try { await this.net.put(this.path(ch.coll, rec.id), rec); pushed++; perColl[ch.coll] = (perColl[ch.coll] || 0) + 1; }
       catch (e) { delete this.hashOf[ch.coll + "/" + ch.id]; this.lastError = String(e.message || e); errs[ch.coll] = String(e.message || e); }
     }
-    Object.keys(perColl).forEach(coll => syncLogAdd({ dir: 'up', coll, count: perColl[coll], ok: true }));
+    for (const coll of Object.keys(perColl)) {
+      const ids = changed.filter(ch => ch.coll === coll && (db[coll] || []).some(x => x.id === ch.id)).map(ch => ch.id);
+      const okIdx = await this.writeIndex(coll, ids);
+      syncLogAdd({ dir: 'up', coll, count: perColl[coll], ok: true, idx: ids.length, idxOk: okIdx, url: this.path(coll, ids[0] || '') });
+    }
     Object.keys(errs).forEach(coll => syncLogAdd({ dir: 'up', coll, count: 0, ok: false, error: errs[coll] }));
     if (!changed.length) syncLogAdd({ dir: 'up', coll: 'كل الأنواع', count: 0, ok: true });
     if (pushed && typeof this.net.getDoc === 'function') {
@@ -3648,6 +3699,10 @@ const SYNC = {
         try { await this.net.put(this.path(coll, rec.id), rec); n++; } catch (e) { this.lastError = String(e.message || e); }
       }
     }
+    for (const coll of SYNC_COLLECTIONS) {
+      const ids = (db[coll] || []).map(r => r.id);
+      if (ids.length) await this.writeIndex(coll, ids);
+    }
     db.settings.sync.lastSync = new Date().toISOString();
     persistOnly();
     return n;
@@ -3685,7 +3740,9 @@ function makeNet(cfg) {
     try { return { id: doc.name.split('/').pop(), data: JSON.parse(doc.fields.json.stringValue) }; }
     catch (e) { return null; }
   };
+  const lastListInfo = [];
   return {
+    listInfo() { return lastListInfo; },
     async list(path, strict = false) {
       const all = [];
       const seen = new Set();
@@ -3693,9 +3750,12 @@ function makeNet(cfg) {
       do {
         if (seen.has(page)) throw new Error('Repeated page');
         seen.add(page);
-        const r = await fetch(base + path + '?pageSize=300&key=' + cfg.apiKey + (page ? '&pageToken=' + encodeURIComponent(page) : ''), { headers: hdr(), signal: AbortSignal.timeout(4500) });
+        const url = base + path + '?pageSize=300&key=' + cfg.apiKey + (page ? '&pageToken=' + encodeURIComponent(page) : '');
+        const r = await fetch(url, { headers: hdr(), cache: 'no-store', signal: AbortSignal.timeout(4500) });
         if (!r.ok) throw new Error('list ' + r.status);
         const j = await r.json();
+        const raw = Array.isArray(j.documents) ? j.documents.length : 0;
+        lastListInfo.push({ url, raw, fields: raw ? Object.keys((j.documents[0] || {}).fields || {}) : [] });
         for (const doc of j.documents || []) {
           const d = dec(doc);
           if (strict && !d) throw new Error('Unreadable account record');
@@ -3706,7 +3766,7 @@ function makeNet(cfg) {
       return all;
     },
     async get(path) {
-      const r = await fetch(base + path + '?key=' + cfg.apiKey, { headers: hdr(), signal: AbortSignal.timeout(4500) });
+      const r = await fetch(base + path + '?key=' + cfg.apiKey, { headers: hdr(), cache: 'no-store', signal: AbortSignal.timeout(4500) });
       if (r.status === 404) return null;
       if (!r.ok) throw new Error('get ' + r.status);
       const j = await r.json();
@@ -3715,13 +3775,13 @@ function makeNet(cfg) {
       return { value: v, etag: j.updateTime };
     },
     async any(path) {
-      const r = await fetch(base + path + '?pageSize=1&key=' + cfg.apiKey, { headers: hdr(), signal: AbortSignal.timeout(4500) });
+      const r = await fetch(base + path + '?pageSize=1&key=' + cfg.apiKey, { headers: hdr(), cache: 'no-store', signal: AbortSignal.timeout(4500) });
       if (!r.ok) throw new Error('any ' + r.status);
       const j = await r.json();
       return (j.documents || []).length > 0;
     },
     async getDoc(path) {
-      const r = await fetch(base + path + '?key=' + cfg.apiKey, { headers: hdr(), signal: AbortSignal.timeout(4500) });
+      const r = await fetch(base + path + '?key=' + cfg.apiKey, { headers: hdr(), cache: 'no-store', signal: AbortSignal.timeout(4500) });
       if (r.status === 404) return null;
       if (!r.ok) throw new Error('get ' + r.status);
       const j = await r.json();
@@ -3729,7 +3789,7 @@ function makeNet(cfg) {
       return { data: d && d.data ? d.data : null, updateTime: j.updateTime };
     },
     async put(path, rec) {
-      const r = await fetch(base + path + '?key=' + cfg.apiKey, { method: 'PATCH', headers: hdr(), signal: AbortSignal.timeout(4500), body: JSON.stringify(enc(rec)) });
+      const r = await fetch(base + path + '?key=' + cfg.apiKey, { method: 'PATCH', headers: hdr(), cache: 'no-store', signal: AbortSignal.timeout(4500), body: JSON.stringify(enc(rec)) });
       if (!r.ok) throw new Error('put ' + r.status);
       return true;
     },
@@ -4646,10 +4706,15 @@ function syncLogHTML() {
   const rows = list.map(e => {
     const t = new Date(e.at);
     const n = e.dir === 'down' ? (e.docs ? fmt(e.docs) + ' مستند' : '0 مستند') : (e.count ? fmt(e.count) + ' سجل' : '—');
+    const shortPath = e.url ? String(e.url).replace(/^https:\/\/firestore\.googleapis\.com\/v1\//, '').replace(/[?&]key=[^&]*/g, '') : '';
+    const extra = e.dir === 'down' && (e.raw !== undefined || (e.fields || []).length || e.idx)
+      ? 'مستندات السيرفر: ' + fmt(e.raw || 0) + (e.idx ? ' • مؤشر: ' + fmt(e.idx) : '') + ((e.fields || []).length ? ' • الحقول: ' + esc(e.fields.join(', ')) : '')
+      : (e.dir === 'up' && e.idx ? 'فهرس: ' + fmt(e.idx) : '');
     return '<tr><td class="num">' + t.toTimeString().slice(0, 5) + '</td><td class="small">' + esc(DIR[e.dir] || e.dir) + '</td>' +
       '<td class="small">' + esc(COLL_LABEL[e.coll] || e.coll || '—') + '</td>' +
       '<td class="n num" style="font-size:.78rem">' + n + '</td>' +
-      '<td class="tiny" style="color:' + (e.ok ? 'var(--ok)' : 'var(--danger)') + '">' + (e.ok ? 'تمام' : esc(e.error || 'فشل')) + '</td></tr>';
+      '<td class="tiny" style="color:' + (e.ok ? 'var(--ok)' : 'var(--danger)') + '">' + (e.ok ? 'تمام' : esc(e.error || 'فشل')) + '</td></tr>' +
+      (shortPath || extra ? '<tr><td colspan="5" class="tiny muted mono" style="word-break:break-all;font-size:.62rem;padding-top:0">' + esc(shortPath) + (extra ? (shortPath ? ' • ' : '') + extra : '') + '</td></tr>' : '');
   }).join('');
   const c = syncCfg();
   const uidNow = (typeof AUTH !== 'undefined' && AUTH.user && AUTH.user.uid) ? AUTH.user.uid : '';
